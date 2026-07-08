@@ -4,7 +4,7 @@ import rclpy
 from cv_bridge import CvBridge
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage, Image
 
 
@@ -15,12 +15,27 @@ class ImageDecompressorNode(Node):
         self.declare_parameter("input_topic", "/uav/camera/color/image_raw/compressed")
         self.declare_parameter("output_topic", "/main/uav/camera/color/image_raw")
         self.declare_parameter("encoding", "bgr8")  # depth는 "16UC1"
+        # RELIABLE by default: depth_image_proc/RegisterNode and RTAB-Map
+        # subscribe RELIABLE, and a best_effort publisher would be dropped
+        # (incompatible QoS). A reliable publisher serves both reliable and
+        # best_effort subscribers. Set "best_effort" to revert.
+        self.declare_parameter("reliability", "reliable")
 
         self.encoding = self.get_parameter("encoding").value
         self.bridge = CvBridge()
 
+        reliability = self.get_parameter("reliability").value
+        qos = QoSProfile(
+            depth=5,
+            history=HistoryPolicy.KEEP_LAST,
+            reliability=(
+                ReliabilityPolicy.BEST_EFFORT
+                if reliability == "best_effort"
+                else ReliabilityPolicy.RELIABLE
+            ),
+        )
         self.publisher = self.create_publisher(
-            Image, self.get_parameter("output_topic").value, qos_profile_sensor_data
+            Image, self.get_parameter("output_topic").value, qos
         )
         self.create_subscription(
             CompressedImage, self.get_parameter("input_topic").value, self._on_compressed, 10

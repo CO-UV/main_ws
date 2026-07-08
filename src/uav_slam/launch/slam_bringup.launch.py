@@ -34,6 +34,12 @@ def generate_launch_description():
                 description="Also run the Part 1 image decompressor nodes.",
             ),
             DeclareLaunchArgument(
+                "register_depth",
+                default_value="true",
+                description="Reproject raw depth into the color frame "
+                "(needed unless the UAV already aligns depth to color).",
+            ),
+            DeclareLaunchArgument(
                 "rviz", default_value="false", description="Launch RViz2."
             ),
             # 1) Part 1 image decompression (/main/uav/camera/*)
@@ -44,6 +50,12 @@ def generate_launch_description():
             ),
             # 2) Static sensor TF (robot_state_publisher / URDF)
             _include("uav_slam", "robot_state_publisher.launch.py"),
+            # 2b) Register raw depth onto the color image grid (uses static TF)
+            _include(
+                "uav_slam",
+                "depth_registration.launch.py",
+                condition=IfCondition(LaunchConfiguration("register_depth")),
+            ),
             # 3) Visual Odometry -> /vo/odom
             _include("uav_slam", "rgbd_odometry.launch.py"),
             # 4) EKF -> /odometry/filtered, odom->base_link

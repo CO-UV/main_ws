@@ -45,8 +45,9 @@ def generate_launch_description():
                 "rgb_topic", default_value="/main/uav/camera/color/image_raw"
             ),
             DeclareLaunchArgument(
+                # Registered depth (aligned to color) from depth_registration.launch.py.
                 "depth_topic",
-                default_value="/main/uav/camera/depth/image_rect_raw",
+                default_value="/main/uav/camera/depth_registered/image_rect",
             ),
             DeclareLaunchArgument(
                 "camera_info_topic",

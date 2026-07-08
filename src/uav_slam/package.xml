@@ -23,6 +23,10 @@
   <exec_depend>rtabmap_slam</exec_depend>
   <exec_depend>robot_localization</exec_depend>
 
+  <!-- Depth registration (raw depth -> color frame) -->
+  <exec_depend>depth_image_proc</exec_depend>
+  <exec_depend>rclcpp_components</exec_depend>
+
   <!-- Part 1 image decompression (optional include in bringup) -->
   <exec_depend>uav_camera_receiver</exec_depend>
 
