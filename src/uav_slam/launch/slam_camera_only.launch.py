@@ -58,6 +58,22 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "rviz", default_value="true", description="Launch RViz2."
             ),
+            DeclareLaunchArgument(
+                "stamp_monitor",
+                default_value="true",
+                description="Report rolling RGB-depth capture stamp statistics.",
+            ),
+            DeclareLaunchArgument(
+                "approx_sync_max_interval",
+                default_value="0.05",
+                description="Initial RGB-depth sync limit; tighten after measurement.",
+            ),
+            DeclareLaunchArgument("sync_queue_size", default_value="10"),
+            DeclareLaunchArgument(
+                "odom_reset_countdown",
+                default_value="10",
+                description="Consecutive VO failures before automatic reset.",
+            ),
             # 1) Part 1 image decompression (/main/uav/camera/*)
             _include(
                 "uav_camera_receiver",
@@ -76,6 +92,24 @@ def generate_launch_description():
                 "depth_registration.launch.py",
                 condition=IfCondition(LaunchConfiguration("register_depth")),
             ),
+            # 2c) Observe original capture stamps before registration. The
+            # monitor never rewrites or republishes image timestamps.
+            Node(
+                package="uav_camera_receiver",
+                executable="rgbd_stamp_monitor_node",
+                name="rgbd_stamp_monitor",
+                output="screen",
+                condition=IfCondition(LaunchConfiguration("stamp_monitor")),
+                parameters=[
+                    {
+                        "color_topic": "/main/uav/camera/color/image_raw",
+                        "depth_topic": "/main/uav/camera/depth/image_rect_raw",
+                        "pair_max_interval": 0.1,
+                        "sync_queue_size": 30,
+                        "window_seconds": 30.0,
+                    }
+                ],
+            ),
             # 3) Visual Odometry (no IMU) -> /vo/odom, publishes odom->base_link
             _include(
                 "uav_slam",
@@ -83,6 +117,14 @@ def generate_launch_description():
                 launch_arguments={
                     "use_imu": "false",
                     "publish_tf": "true",
+                    "approx_sync_max_interval": LaunchConfiguration(
+                        "approx_sync_max_interval"
+                    ),
+                    "topic_queue_size": "10",
+                    "sync_queue_size": LaunchConfiguration("sync_queue_size"),
+                    "odom_reset_countdown": LaunchConfiguration(
+                        "odom_reset_countdown"
+                    ),
                     # WiFi delivers frames in bursts; process in order so VO
                     # compares consecutive frames instead of skipping to newest.
                     "always_process_most_recent_frame": "false",
@@ -92,7 +134,15 @@ def generate_launch_description():
             _include(
                 "uav_slam",
                 "rtabmap.launch.py",
-                launch_arguments={"odom_topic": "/vo/odom"},
+                launch_arguments={
+                    "odom_topic": "/vo/odom",
+                    "use_imu": "false",
+                    "approx_sync_max_interval": LaunchConfiguration(
+                        "approx_sync_max_interval"
+                    ),
+                    "topic_queue_size": "10",
+                    "sync_queue_size": LaunchConfiguration("sync_queue_size"),
+                },
             ),
             # 5) Optional RViz2
             Node(

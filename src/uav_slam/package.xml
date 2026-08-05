@@ -4,9 +4,8 @@
   <name>uav_slam</name>
   <version>0.1.0</version>
   <description>
-    Main-PC SLAM bringup for the UAV RGB-D + FC IMU pipeline:
-    rgbd_odometry (VO) -> robot_localization EKF -> RTAB-Map, with the
-    robot description (URDF/xacro) publishing the static sensor TF tree.
+    Main-PC RGB-D SLAM bringup with camera-only VO and optional FC IMU/EKF
+    pipelines, depth registration, RTAB-Map, and static sensor TFs.
   </description>
   <maintainer email="dhsecretid@gmail.com">duhun</maintainer>
   <license>Apache-2.0</license>

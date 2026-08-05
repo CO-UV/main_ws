@@ -151,7 +151,9 @@ ros2 launch uav_slam slam_bringup.launch.py decompress:=false
 ```
 
 IMU/EKF 없이 카메라만 벤치 테스트할 때는 camera-only 구성을 사용한다. 이 모드는
-visual odometry가 `odom -> base_link` TF를 직접 발행한다.
+visual odometry가 `/vo/odom`과 `odom -> base_link` TF를 직접 발행하고 RTAB-Map은
+이를 그대로 사용한다. `/uav/imu`, EKF, `/odometry/filtered`는 이 경로에 포함되지
+않는다.
 
 ```bash
 ros2 launch uav_slam slam_camera_only.launch.py
@@ -159,9 +161,65 @@ ros2 launch uav_slam slam_camera_only.launch.py
 ros2 launch uav_slam slam_camera_only.launch.py decompress:=false
 ```
 
-Wi-Fi/DDS에서 늦게 도착한 중복 프레임은 압축 해제 노드가 제거하며, camera-only
-구성은 프레임을 timestamp 순서대로 처리한다. 관련 진단 기록은
+기본 동기화 허용치는 50 ms이고 큐 크기는 10이다. 런치에 포함된
+`rgbd_stamp_monitor`가 압축 해제된 원본 RGB/Depth 헤더를 읽어 30초 이동 구간의
+수신 Hz, pair Hz, signed 시간차, absolute p95, 역순 timestamp 수를 출력한다. 이
+노드는 영상을 재발행하거나 timestamp를 변경하지 않는다.
+
+```bash
+ros2 launch uav_slam slam_camera_only.launch.py \
+  approx_sync_max_interval:=0.05 sync_queue_size:=10
+```
+
+30초 이상 측정한 `abs_ms p95`가 20 ms 이하이고 paired rate가 13.5 Hz 이상이면
+`approx_sync_max_interval:=0.02`로 줄여 시험한다. pair rate가 떨어지면 0.05로
+되돌린다. 모니터를 끄려면 `stamp_monitor:=false`를 지정한다.
+
+Wi-Fi/DDS에서 늦게 도착한 중복 프레임은 압축 해제 노드가 제거하고, 그 과정에서도
+송신 `header.stamp`는 그대로 보존한다. camera-only 구성은 프레임을 timestamp
+순서대로 처리한다. 관련 진단 기록은
 [0708_camera_only_tf_stamp_issue.md](0708_camera_only_tf_stamp_issue.md)를 참고한다.
+
+### Camera-only 맵의 수평 기준
+
+Camera-only 구성에는 IMU 중력 방향이 없으므로 RTAB-Map은 바닥을 자동으로
+수평면으로 정렬하지 않는다. 시작 시점의 `base_link` 자세가 `map`의 기준이 되고,
+visual odometry의 roll/pitch 오차가 누적되면 실제로 평평한 바닥도 진행 방향을 따라
+휘어질 수 있다. odometry가 reset되어 새 map ID가 생성되면 맵 조각마다 수평 기준이
+달라질 수도 있다.
+
+현재 `camera_only.urdf.xacro`는 카메라 장착 자세를 roll 0도, pitch 90도, yaw
+0도로 가정한다. 실제 장착각이 이 값과 다르거나 시작할 때 기체가 기울어져 있으면
+맵 전체에 일정한 기울기가 생기므로, 실제 장착 roll/pitch를 측정해 URDF에 반영하고
+기체를 수평으로 둔 상태에서 SLAM을 시작해야 한다.
+
+증상은 다음과 같이 구분한다.
+
+| 증상 | 우선 확인할 원인 |
+|---|---|
+| 단일 Depth 점군부터 일정하게 기울어짐 | 카메라 장착 TF 또는 시작 자세 |
+| 단일 Depth 점군의 평면 자체가 휘어짐 | Depth intrinsics, depth scale 또는 왜곡 |
+| 시작은 평평하지만 이동할수록 휘어짐 | VO roll/pitch 누적 오차와 RGB-D 처리 공백 |
+| 구간마다 각도가 갑자기 달라짐 | odometry reset과 분리된 map ID |
+
+고도가 변하는 UAV에 `Reg/Force3DoF=true`를 적용하면 `z`까지 고정되므로 적합하지
+않다. 기체가 항상 수평이라는 제한된 시험에서는 VO 위치의 `x, y, z`와 yaw만
+남기는 4DoF 출력 필터를 사용할 수 있다. 실제 비행체는 이동할 때 roll/pitch가
+변하므로 이를 무조건 0으로 만들면 점군이 왜곡될 수 있다. IMU 없이 실제 비행을
+지원하려면 아래처럼 등록된 Depth의 바닥 평면 normal로 roll/pitch를 추정하는
+별도 보정 단계가 필요하다.
+
+```text
+RGB-D -> rgbd_odometry (/vo/odom_raw)
+                     + registered Depth 바닥 평면 추정
+                     -> x/y/z/yaw 유지, roll/pitch 보정
+                     -> /vo/odom + odom->base_link TF
+                     -> RTAB-Map
+```
+
+수평 보정은 VO 추적 실패를 복구하지 않는다. registered Depth의 처리율 저하나 긴
+프레임 공백으로 odometry reset이 반복되는 경우에는 입력 파이프라인을 먼저
+안정화해야 한다.
 
 ## 10. ArUco 마커 검출
 
@@ -189,6 +247,8 @@ ros2 launch uav_aruco aruco_detector.launch.py allowed_ids:="1,2"
   실제로 겪은 문제의 원인 분석과 해결 기록 (같은 증상 재발 시 먼저 확인)
 - **[0708_camera_only_tf_stamp_issue.md](0708_camera_only_tf_stamp_issue.md)** —
   camera-only SLAM의 TF timestamp 및 중복 publisher 진단 기록
+- **[V4L2_RGBD_SYNC_PLAN.md](V4L2_RGBD_SYNC_PLAN.md)** — V4L2 송신 구조를
+  유지하면서 capture timestamp와 RGB-D 동기화를 개선하는 단계별 계획
 
 ## 저장소 구조
 

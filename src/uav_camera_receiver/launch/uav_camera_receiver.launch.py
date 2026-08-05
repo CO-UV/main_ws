@@ -15,6 +15,8 @@ def generate_launch_description():
                         "input_topic": "/uav/camera/color/image_raw/compressed",
                         "output_topic": "/main/uav/camera/color/image_raw",
                         "encoding": "bgr8",
+                        "camera_info_input_topic": "/uav/camera/color/camera_info",
+                        "camera_info_output_topic": "/main/uav/camera/color/camera_info",
                     }
                 ],
             ),
@@ -28,6 +30,8 @@ def generate_launch_description():
                         "input_topic": "/uav/camera/depth/image_rect_raw/compressed",
                         "output_topic": "/main/uav/camera/depth/image_rect_raw",
                         "encoding": "16UC1",
+                        "camera_info_input_topic": "/uav/camera/depth/camera_info",
+                        "camera_info_output_topic": "/main/uav/camera/depth/camera_info",
                     }
                 ],
             ),

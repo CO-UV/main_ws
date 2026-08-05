@@ -20,14 +20,27 @@ def _make_node(context, *args, **kwargs):
     use_imu = _as_bool(context, "use_imu")
     publish_tf = _as_bool(context, "publish_tf")
     process_recent_only = _as_bool(context, "always_process_most_recent_frame")
+    max_interval = float(
+        LaunchConfiguration("approx_sync_max_interval").perform(context)
+    )
+    topic_queue_size = int(
+        LaunchConfiguration("topic_queue_size").perform(context)
+    )
+    sync_queue_size = int(
+        LaunchConfiguration("sync_queue_size").perform(context)
+    )
+    reset_countdown = int(
+        LaunchConfiguration("odom_reset_countdown").perform(context)
+    )
 
     params = {
         "frame_id": "base_link",
         "approx_sync": True,
-        # Measured live: color 15fps / depth 9fps, nearest color-depth
-        # interval median 15ms / max 52ms. 20ms dropped ~34% of depth
-        # frames; 50ms keeps ~98%.
-        "approx_sync_max_interval": 0.05,
+        # Keep this wide while validating the UAV's DQBUF timestamps. Tighten
+        # it only after the independent stamp monitor reports a stable p95.
+        "approx_sync_max_interval": max_interval,
+        "topic_queue_size": topic_queue_size,
+        "sync_queue_size": sync_queue_size,
         "wait_imu_to_init": use_imu,
         "publish_tf": publish_tf,
         # Frames arrive over WiFi in bursts (arrival gap << stamp gap), so the
@@ -36,15 +49,13 @@ def _make_node(context, *args, **kwargs):
         # order so tracking sees consecutive frames.
         "always_process_most_recent_frame": process_recent_only,
         "Odom/Strategy": "0",
-        # The Wi-Fi RGB-D stream is sparse (depth ~5-9 Hz). Requiring RTAB-Map's
-        # default 20 visual inliers prevented initialization even when 7 valid
-        # inliers were observed. Six is a practical floor for PnP while still
-        # rejecting the repeated 0-inlier matches seen in the failure log.
-        "Vis/MinInliers": "6",
+        # RTAB-Map clamps this parameter to 8, so use the real minimum instead
+        # of requesting 6 and relying on a runtime correction.
+        "Vis/MinInliers": "8",
         "Vis/MaxFeatures": "1000",
-        # Clear the frame-to-map state after consecutive failures so a bad
-        # initial reference does not make every later frame compare to node -1.
-        "Odom/ResetCountdown": "3",
+        # Camera-only bringup uses a longer grace period because its depth
+        # stream can arrive in short bursts.
+        "Odom/ResetCountdown": str(reset_countdown),
     }
 
     remappings = [
@@ -83,7 +94,7 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument(
                 "camera_info_topic",
-                default_value="/uav/camera/color/camera_info",
+                default_value="/main/uav/camera/color/camera_info",
             ),
             DeclareLaunchArgument("imu_topic", default_value="/uav/imu"),
             DeclareLaunchArgument(
@@ -101,6 +112,18 @@ def generate_launch_description():
                 default_value="true",
                 description="true=drop all but newest frame (default); false="
                 "process in order (helps when WiFi delivers frames in bursts).",
+            ),
+            DeclareLaunchArgument(
+                "approx_sync_max_interval",
+                default_value="0.05",
+                description="Maximum RGB-depth stamp difference in seconds.",
+            ),
+            DeclareLaunchArgument("topic_queue_size", default_value="10"),
+            DeclareLaunchArgument("sync_queue_size", default_value="5"),
+            DeclareLaunchArgument(
+                "odom_reset_countdown",
+                default_value="3",
+                description="Consecutive VO failures before automatic reset.",
             ),
             OpaqueFunction(function=_make_node),
         ]

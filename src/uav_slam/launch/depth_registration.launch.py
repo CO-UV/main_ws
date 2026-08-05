@@ -29,11 +29,11 @@ def generate_launch_description():
         [
             DeclareLaunchArgument(
                 "color_info_topic",
-                default_value="/uav/camera/color/camera_info",
+                default_value="/main/uav/camera/color/camera_info",
             ),
             DeclareLaunchArgument(
                 "depth_info_topic",
-                default_value="/uav/camera/depth/camera_info",
+                default_value="/main/uav/camera/depth/camera_info",
             ),
             DeclareLaunchArgument(
                 "depth_topic",

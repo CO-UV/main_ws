@@ -29,6 +29,8 @@ setup(
     entry_points={
         'console_scripts': [
             'image_decompressor_node = uav_camera_receiver.image_decompressor_node:main',
+            'rgbd_stamp_monitor_node = '
+            'uav_camera_receiver.rgbd_stamp_monitor_node:main',
         ],
     },
 )
