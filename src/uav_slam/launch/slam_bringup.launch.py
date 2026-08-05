@@ -8,7 +8,11 @@ is already publishing /uav/camera/* and /uav/imu.
     ros2 launch uav_slam slam_bringup.launch.py decompress:=false  # Part1 elsewhere
 """
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import (
+    DeclareLaunchArgument,
+    GroupAction,
+    IncludeLaunchDescription,
+)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
@@ -16,11 +20,17 @@ from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
 
-def _include(pkg, launch_file, condition=None):
+def _include(pkg, launch_file, condition=None, launch_arguments=None):
     src = PythonLaunchDescriptionSource(
         PathJoinSubstitution([FindPackageShare(pkg), "launch", launch_file])
     )
-    return IncludeLaunchDescription(src, condition=condition)
+    include = IncludeLaunchDescription(
+        src, launch_arguments=(launch_arguments or {}).items()
+    )
+    # Wrap in a scoped GroupAction so launch args declared inside the included
+    # file (e.g. depth_registration's depth_topic) do NOT leak into this
+    # parent scope and override later includes (rgbd_odometry/rtabmap depth).
+    return GroupAction([include], condition=condition)
 
 
 def generate_launch_description():

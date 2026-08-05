@@ -1,0 +1,104 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: rviz_common/Views
+    Name: Views
+Visualization Manager:
+  Global Options:
+    Background Color: 32; 34; 38
+    Fixed Frame: map
+    Frame Rate: 30
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Ground grid
+      Enabled: true
+      Cell Size: 0.5
+      Plane: XY
+    - Class: rviz_default_plugins/RobotModel
+      Name: Camera TF model
+      Enabled: true
+      Description Source: Topic
+      Description Topic:
+        Value: /robot_description
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+      Visual Enabled: true
+      Collision Enabled: false
+    - Class: rviz_default_plugins/TF
+      Name: Required camera TF
+      Enabled: true
+      Frame Timeout: 15
+      Marker Scale: 0.25
+      Show Arrows: true
+      Show Axes: true
+      Show Names: true
+      Frames:
+        All Enabled: false
+        base_link:
+          Value: true
+        flight_controller_link:
+          Value: true
+        imu_link:
+          Value: true
+        camera_mount_link:
+          Value: true
+        uav_realsense_color_optical_frame:
+          Value: true
+        uav_realsense_depth_optical_frame:
+          Value: true
+    - Class: rviz_default_plugins/Image
+      Name: RGB input
+      Enabled: true
+      Topic:
+        Value: /main/uav/camera/color/image_raw
+        Reliability Policy: Best Effort
+      Normalize Range: true
+    - Class: rviz_default_plugins/Image
+      Name: Registered depth
+      Enabled: true
+      Topic:
+        Value: /main/uav/camera/depth_registered/image_rect
+        Reliability Policy: Best Effort
+      Normalize Range: true
+    - Class: rviz_default_plugins/Odometry
+      Name: Visual odometry
+      Enabled: true
+      Topic:
+        Value: /vo/odom
+        Reliability Policy: Reliable
+      Keep: 200
+      Shape: Arrow
+      Covariance:
+        Value: false
+    - Class: rviz_default_plugins/PointCloud2
+      Name: RTAB-Map cloud
+      Enabled: true
+      Topic:
+        Value: /rtabmap/cloud_map
+        Depth: 5
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+      Style: Points
+      Size (m): 0.015
+      Color Transformer: RGB8
+    - Class: rviz_default_plugins/Map
+      Name: RTAB-Map occupancy grid
+      Enabled: false
+      Topic:
+        Value: /map
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/FocusCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 3
+      Focal Point:
+        X: 0
+        Y: 0
+        Z: 0
+      Name: Orbit

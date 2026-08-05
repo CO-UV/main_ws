@@ -1,0 +1,73 @@
+<?xml version="1.0"?>
+<robot name="uav_camera_only" xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <!-- Minimal TF model required by RGB-D odometry and depth registration. -->
+  <xacro:include filename="$(find realsense2_description)/urdf/_d435i.urdf.xacro"/>
+
+  <xacro:arg name="use_nominal_camera_extrinsics" default="true"/>
+  <xacro:arg name="camera_mount_x" default="0.000"/>
+  <xacro:arg name="camera_mount_y" default="0.000"/>
+  <xacro:arg name="camera_mount_z" default="-0.090"/>
+  <xacro:arg name="camera_mount_roll" default="0.000"/>
+  <xacro:arg name="camera_mount_pitch" default="1.570796"/>
+  <xacro:arg name="camera_mount_yaw" default="0.000"/>
+
+  <!-- VO reports this frame. The small marker makes its axes easy to inspect. -->
+  <link name="base_link">
+    <visual>
+      <geometry><sphere radius="0.025"/></geometry>
+      <material name="base_marker"><color rgba="0.9 0.2 0.1 1"/></material>
+    </visual>
+  </link>
+
+  <!-- FC is only a visual reference for the body origin/axes. -->
+  <joint name="base_to_flight_controller" type="fixed">
+    <parent link="base_link"/>
+    <child link="flight_controller_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+  <link name="flight_controller_link">
+    <visual>
+      <geometry><box size="0.050 0.050 0.012"/></geometry>
+      <material name="fc"><color rgba="0.65 0.68 0.72 1"/></material>
+    </visual>
+  </link>
+
+  <!-- Battery sits between the FC (top) and the camera (bottom). Visual only. -->
+  <!-- TODO: replace box size and z offset with the measured LiPo dimensions. -->
+  <joint name="base_to_battery" type="fixed">
+    <parent link="base_link"/>
+    <child link="battery_link"/>
+    <origin xyz="0 0 -0.045" rpy="0 0 0"/>
+  </joint>
+  <link name="battery_link">
+    <visual>
+      <geometry><box size="0.140 0.045 0.045"/></geometry>
+      <material name="battery"><color rgba="0.15 0.15 0.18 1"/></material>
+    </visual>
+  </link>
+
+  <!-- Keep the FC IMU frame visible for mounting-axis verification. -->
+  <joint name="base_to_imu" type="fixed">
+    <parent link="base_link"/>
+    <child link="imu_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+  <link name="imu_link"/>
+
+  <joint name="base_to_camera_mount" type="fixed">
+    <parent link="base_link"/>
+    <child link="camera_mount_link"/>
+    <origin
+      xyz="$(arg camera_mount_x) $(arg camera_mount_y) $(arg camera_mount_z)"
+      rpy="$(arg camera_mount_roll) $(arg camera_mount_pitch) $(arg camera_mount_yaw)"/>
+  </joint>
+  <link name="camera_mount_link"/>
+
+  <!-- Keeps the D435 color/depth optical frames used in message frame_id values. -->
+  <xacro:sensor_d435i
+    parent="camera_mount_link"
+    name="uav_realsense"
+    use_nominal_extrinsics="$(arg use_nominal_camera_extrinsics)">
+    <origin xyz="0 0 0.008" rpy="0 0 0"/>
+  </xacro:sensor_d435i>
+</robot>

@@ -1,4 +1,4 @@
-# main_wsss
+# UAV Main PC Workspace
 
 메인 PC에서 UAV(라즈베리파이)가 발행하는 카메라/상태 토픽을 수신하기 위한
 ROS2 워크스페이스. Fast DDS Discovery Server + Super Client 구성을 사용한다
@@ -23,7 +23,13 @@ sudo apt install -y \
   ros-humble-image-transport \
   ros-humble-compressed-image-transport \
   ros-humble-rqt-image-view \
+  ros-humble-depth-image-proc \
+  ros-humble-realsense2-description \
+  ros-humble-robot-localization \
+  ros-humble-rtabmap-ros \
+  ros-humble-rviz2 \
   python3-opencv \
+  python3-numpy \
   python3-colcon-common-extensions
 ```
 
@@ -129,12 +135,60 @@ rqt_image_view /main/uav/camera/color/image_raw       # 색상 정상인지 육�
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)에 동일 증상과 원인 분석이 정리돼
 있으니 먼저 확인할 것.
 
+## 9. RGB-D SLAM 실행
+
+UAV의 RGB-D와 FC IMU를 함께 사용하는 기본 파이프라인은 다음과 같이 실행한다.
+
+```bash
+ros2 launch uav_slam slam_bringup.launch.py
+```
+
+압축 해제 노드가 이미 실행 중이면 중복 publisher와 timestamp 역전을 피하도록
+`decompress:=false`를 지정한다.
+
+```bash
+ros2 launch uav_slam slam_bringup.launch.py decompress:=false
+```
+
+IMU/EKF 없이 카메라만 벤치 테스트할 때는 camera-only 구성을 사용한다. 이 모드는
+visual odometry가 `odom -> base_link` TF를 직접 발행한다.
+
+```bash
+ros2 launch uav_slam slam_camera_only.launch.py
+# 압축 해제 노드가 이미 실행 중인 경우
+ros2 launch uav_slam slam_camera_only.launch.py decompress:=false
+```
+
+Wi-Fi/DDS에서 늦게 도착한 중복 프레임은 압축 해제 노드가 제거하며, camera-only
+구성은 프레임을 timestamp 순서대로 처리한다. 관련 진단 기록은
+[0708_camera_only_tf_stamp_issue.md](0708_camera_only_tf_stamp_issue.md)를 참고한다.
+
+## 10. ArUco 마커 검출
+
+등록된 depth와 color camera info를 사용해 ArUco pose와 거리 표시 영상을 발행한다.
+`marker_length`는 인쇄된 마커의 바깥쪽 검은 테두리 한 변을 미터 단위로 지정한다.
+
+```bash
+ros2 launch uav_aruco aruco_detector.launch.py marker_length:=0.181
+ros2 run rqt_image_view rqt_image_view /main/aruco/debug_image
+```
+
+특정 ID만 검출하려면 쉼표로 구분한다.
+
+```bash
+ros2 launch uav_aruco aruco_detector.launch.py allowed_ids:="1,2"
+```
+
+주요 출력은 `/main/aruco/debug_image`와 `/main/aruco/poses`다.
+
 ## 문서 구성
 
 - **README.md** (이 문서) — 새 머신에 처음부터 재현하는 설치 가이드
 - **[MAIN_PC_SETUP.md](MAIN_PC_SETUP.md)** — 워크스페이스/노드 구조 설계 배경
 - **[TROUBLESHOOTING.md](TROUBLESHOOTING.md)** — 색상 깨짐, 프레임 드롭 등
   실제로 겪은 문제의 원인 분석과 해결 기록 (같은 증상 재발 시 먼저 확인)
+- **[0708_camera_only_tf_stamp_issue.md](0708_camera_only_tf_stamp_issue.md)** —
+  camera-only SLAM의 TF timestamp 및 중복 publisher 진단 기록
 
 ## 저장소 구조
 
@@ -147,5 +201,7 @@ main_ws/
 │   ├── start_discovery_server.sh        # Discovery Server 실행 스크립트
 │   └── fastdds_shm_profile.xml          # SHM 전송 강제 + 세그먼트 8MB 프로파일
 └── src/
-    └── uav_camera_receiver/             # 압축 해제 노드 (color/depth)
+    ├── uav_camera_receiver/             # 압축 해제 노드 (color/depth)
+    ├── uav_slam/                        # RGB-D odometry, EKF, RTAB-Map bringup
+    └── uav_aruco/                       # ArUco 검출, pose/거리 발행
 ```

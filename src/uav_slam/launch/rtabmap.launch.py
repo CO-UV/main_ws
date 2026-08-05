@@ -21,9 +21,25 @@ def _make_node(context, *args, **kwargs):
                 "subscribe_rgbd": False,
                 "approx_sync": True,
                 "wait_for_transform": 0.3,
-                "Rtabmap/DetectionRate": "1.0",
-                "RGBD/NeighborLinkRefining": "true",
                 "Mem/IncrementalMemory": "true",
+                "RGBD/NeighborLinkRefining": "true",
+                # --- loop closure tuning: reduce ghosting/double-walls by
+                # firing more (and accepting more) drift corrections. ---
+                # Local loop closures when we re-enter a previously mapped area
+                # (corrects drift even without recognizing the exact same image).
+                "RGBD/ProximityBySpace": "true",
+                "RGBD/ProximityByTime": "false",
+                # More detection attempts per second (was 1.0).
+                "Rtabmap/DetectionRate": "2.0",
+                # Denser pose graph -> more revisit/closure opportunities.
+                "RGBD/LinearUpdate": "0.05",   # add a node every ~5 cm (def 0.1)
+                "RGBD/AngularUpdate": "0.05",  # add a node every ~3 deg (def 0.1)
+                # Accept registration/closures in the sparser down-facing views
+                # (we saw closures rejected at "inliers 0..7/20"). Default 20.
+                "Vis/MinInliers": "15",
+                # Guard against BAD closures: reject any that push the graph
+                # optimization error above this (m). Keeps MinInliers=15 safe.
+                "RGBD/OptimizeMaxError": "3.0",
             }
         ],
         remappings=[

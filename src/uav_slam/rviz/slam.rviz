@@ -12,22 +12,22 @@ Visualization Manager:
     - Class: rviz_default_plugins/TF
       Name: TF
       Enabled: true
-      Show Names: true
+      Show Names: false
     - Class: rviz_default_plugins/PointCloud2
       Name: CloudMap
       Enabled: true
       Topic:
-        Value: /rtabmap/cloud_map
+        Value: /cloud_map
         Depth: 5
-        Durability Policy: Volatile
+        Durability Policy: Transient Local
         Reliability Policy: Reliable
       Size (m): 0.01
       Style: Points
     - Class: rviz_default_plugins/Odometry
-      Name: EkfOdom
+      Name: VoOdom
       Enabled: true
       Topic:
-        Value: /odometry/filtered
+        Value: /vo/odom
       Keep: 100
       Covariance:
         Value: false

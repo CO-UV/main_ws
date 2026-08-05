@@ -1,5 +1,8 @@
+__pycache__/
+*.py[cod]
+
+# Runtime diagnostics and ROS/colcon build output
+ros_log.txt
 build/
 install/
 log/
-__pycache__/
-*.pyc
