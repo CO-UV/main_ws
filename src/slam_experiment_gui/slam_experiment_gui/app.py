@@ -283,6 +283,8 @@ class SlamExperimentWindow(QMainWindow):
         options_layout.addStretch(1)
         layout.addWidget(options_box)
 
+        layout.addWidget(self._build_marker_box())
+
         status_row = QHBoxLayout()
         self.run_status = QLabel("● IDLE")
         self.run_status.setStyleSheet("font-weight: bold; color: #888;")
@@ -436,6 +438,122 @@ class SlamExperimentWindow(QMainWindow):
                 self.event_handle = None
             QMessageBox.critical(self, "시작 실패", str(error))
 
+    def _build_marker_box(self) -> QGroupBox:
+        """Marker identity has to be set per mission, so it belongs on screen.
+
+        The launch defaults are placeholders: run with the wrong IDs and every
+        marker is stored with role "unknown", which no downstream step can
+        recover because the role is what tells the survivor from the UGV.
+        """
+        box = QGroupBox("ArUco 마커")
+        row = QHBoxLayout(box)
+
+        self.aruco_check = QCheckBox("검출 실행")
+        self.aruco_check.setChecked(True)
+        self.aruco_check.setToolTip(
+            "SLAM과 함께 ArUco 검출 노드를 실행합니다. 이 노드는 TF를 발행하지 "
+            "않으므로 odometry나 매핑에 영향을 주지 않습니다."
+        )
+        self.aruco_check.toggled.connect(self._aruco_toggled)
+
+        self.ugv_id_spin = QSpinBox()
+        self.ugv_id_spin.setRange(0, 999)
+        self.ugv_id_spin.setValue(1)
+        self.ugv_id_spin.setToolTip("UGV에 부착한 마커의 인쇄된 ID.")
+        self.survivor_id_spin = QSpinBox()
+        self.survivor_id_spin.setRange(0, 999)
+        self.survivor_id_spin.setValue(2)
+        self.survivor_id_spin.setToolTip("조난자가 달고 있는 마커의 인쇄된 ID.")
+        for spin in (self.ugv_id_spin, self.survivor_id_spin):
+            spin.valueChanged.connect(self._update_marker_warning)
+
+        self.marker_length_spin = QDoubleSpinBox()
+        self.marker_length_spin.setRange(0.01, 2.0)
+        self.marker_length_spin.setDecimals(3)
+        self.marker_length_spin.setSingleStep(0.005)
+        self.marker_length_spin.setSuffix(" m")
+        self.marker_length_spin.setValue(0.181)
+        self.marker_length_spin.setToolTip(
+            "인쇄된 마커의 바깥 검은 테두리 한 변 길이. 실측값과 다르면 PnP "
+            "거리가 정확히 그 비율만큼 틀어집니다."
+        )
+
+        self.marker_hold_spin = QDoubleSpinBox()
+        self.marker_hold_spin.setRange(0.5, 30.0)
+        self.marker_hold_spin.setDecimals(1)
+        self.marker_hold_spin.setSingleStep(0.5)
+        self.marker_hold_spin.setSuffix(" s")
+        self.marker_hold_spin.setValue(3.0)
+        self.marker_hold_spin.setToolTip(
+            "이 시간만큼 연속으로 검출되어야 최종 검출로 인정합니다."
+        )
+
+        self.marker_restrict_check = QCheckBox("지정 ID만")
+        self.marker_restrict_check.setChecked(False)
+        self.marker_restrict_check.setToolTip(
+            "체크하면 위 두 ID 외의 마커는 무시합니다. 해제하면 모든 ID를 "
+            "검출하되 역할은 'unknown'으로 기록됩니다."
+        )
+
+        self.marker_warning = QLabel("")
+        self.marker_warning.setStyleSheet("color: #ef5350; font-weight: bold;")
+
+        row.addWidget(self.aruco_check)
+        row.addWidget(QLabel("UGV ID"))
+        row.addWidget(self.ugv_id_spin)
+        row.addWidget(QLabel("조난자 ID"))
+        row.addWidget(self.survivor_id_spin)
+        row.addWidget(self.marker_restrict_check)
+        row.addWidget(QLabel("마커 한 변"))
+        row.addWidget(self.marker_length_spin)
+        row.addWidget(QLabel("확정 시간"))
+        row.addWidget(self.marker_hold_spin)
+        row.addWidget(self.marker_warning)
+        row.addStretch(1)
+        self._update_marker_warning()
+        return box
+
+    def _aruco_toggled(self, enabled: bool) -> None:
+        for widget in (
+            self.ugv_id_spin,
+            self.survivor_id_spin,
+            self.marker_restrict_check,
+            self.marker_length_spin,
+            self.marker_hold_spin,
+        ):
+            widget.setEnabled(enabled)
+        self._update_marker_warning()
+
+    def _update_marker_warning(self) -> None:
+        clash = (
+            self.aruco_check.isChecked()
+            and self.ugv_id_spin.value() == self.survivor_id_spin.value()
+        )
+        self.marker_warning.setText(
+            "두 마커 ID가 같습니다" if clash else ""
+        )
+        self.start_button.setEnabled(not clash and not self.process_manager.running)
+
+    def _marker_arguments(self):
+        """Launch arguments describing this mission's two markers."""
+        if not self.aruco_check.isChecked():
+            return ["aruco:=false"]
+        ugv = self.ugv_id_spin.value()
+        survivor = self.survivor_id_spin.value()
+        if ugv == survivor:
+            raise ValueError(
+                "UGV 마커 ID와 조난자 마커 ID가 같습니다. 서로 다른 ID를 "
+                "지정해야 역할을 구분할 수 있습니다."
+            )
+        allowed = f"{ugv},{survivor}" if self.marker_restrict_check.isChecked() else "-1"
+        return [
+            "aruco:=true",
+            f"marker_roles:={ugv}:ugv,{survivor}:survivor",
+            f"allowed_ids:={allowed}",
+            f"marker_length:={self.marker_length_spin.value():.3f}",
+            f"marker_hold_seconds:={self.marker_hold_spin.value():.1f}",
+        ]
+
     def _launch_arguments(self, database: Path):
         def boolean(value: bool) -> str:
             return "true" if value else "false"
@@ -450,7 +568,7 @@ class SlamExperimentWindow(QMainWindow):
             f"approx_sync_max_interval:={self.sync_spin.value():.3f}",
             f"sync_queue_size:={self.queue_spin.value()}",
             f"odom_reset_countdown:={self.reset_spin.value()}",
-        ]
+        ] + self._marker_arguments()
 
     def _stop_session(self) -> None:
         if not self.process_manager.running:
@@ -694,7 +812,11 @@ class SlamExperimentWindow(QMainWindow):
         )
 
     def _set_running_ui(self, running: bool) -> None:
-        self.start_button.setEnabled(not running)
+        # Marker settings only take effect at launch, so freeze them while a
+        # run owns them; the warning check owns the start button.
+        self.aruco_check.setEnabled(not running)
+        self._aruco_toggled(self.aruco_check.isChecked() and not running)
+        self._update_marker_warning()
         self.name_edit.setEnabled(not running)
         self.resume_check.setEnabled(not running)
         self.load_button.setEnabled(not running)
