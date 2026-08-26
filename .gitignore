@@ -7,3 +7,6 @@ build/
 install/
 log/
 maps/
+
+# Recorded sensor data (hundreds of MB per session)
+bags/

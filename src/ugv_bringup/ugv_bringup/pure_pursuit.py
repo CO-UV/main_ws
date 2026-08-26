@@ -1,17 +1,16 @@
-"""Pure-pursuit path follower for the warehouse UGV.
+"""Pure-pursuit path follower for the UGV.
 
-Subscribes to a nav_msgs/Path (typically /planned_path from ugv_path_planner)
-and the UGV odometry (/ugv/odom, published by the gz OdometryPublisher
-plugin), and drives the vehicle to the goal by publishing geometry_msgs/Twist
-on /ugv/cmd_vel.
+Subscribes to a nav_msgs/Path (typically /planned_path from
+ugv_nav2_planning.launch.py) and the UGV odometry, and drives the vehicle to
+the goal by publishing geometry_msgs/Twist. All three topics are parameters.
 
-Frame handling: unlike the DiffDrive plugin's wheel odometry (which starts at
-(0, 0, yaw=0) relative to the spawn pose), the gz OdometryPublisher plugin
-used here for ground-truth odometry reports the model's pose directly in the
-world frame -- confirmed by spawning at a non-zero pose and observing
-/ugv/odom start at that same absolute position. The path is also expressed in
-the world/map frame, so /ugv/odom can be compared to it directly with no
-spawn offset.
+Frame handling: the odometry pose is compared to the path directly, with no
+offset, so odom_topic must report the vehicle pose in the same frame the path
+is expressed in (map by default). An odometry source that starts at
+(0, 0, yaw=0) relative to a spawn pose needs that offset applied upstream.
+
+    ros2 run ugv_bringup pure_pursuit --ros-args \
+      -p odom_topic:=/ugv/odom -p cmd_topic:=/ugv/cmd_vel
 """
 
 import math
@@ -46,12 +45,12 @@ class PurePursuit(Node):
         self.path_topic = str(self.declare_parameter('path_topic', '/planned_path').value)
         self.odom_topic = str(self.declare_parameter('odom_topic', '/ugv/odom').value)
         self.cmd_topic = str(self.declare_parameter('cmd_topic', '/ugv/cmd_vel').value)
-        # Keep the corner-cutting radius within the A* planner's own safety
-        # margin (robot_radius + obstacle_padding, 0.55 m by default -- see
-        # astar_planner.launch.py). A larger lookahead cuts corners wider than
-        # the path's inflation buffer and can clip obstacles the path was
-        # routed around (observed: 1.2 m drove the UGV straight into a shelf
-        # the A* path detoured around).
+        # Keep the corner-cutting radius within the planner's own safety
+        # margin (robot_radius + inflation_radius, 0.22 + 0.50 m -- see
+        # config/global_planner.yaml). A larger lookahead cuts corners wider
+        # than the path's inflation buffer and can clip obstacles the path was
+        # routed around (observed in simulation: 1.2 m drove the UGV straight
+        # into an obstacle the planned path detoured around).
         self.lookahead = float(self.declare_parameter('lookahead', 0.5).value)
         self.max_linear = float(self.declare_parameter('max_linear', 1.0).value)
         self.max_angular = float(self.declare_parameter('max_angular', 2.0).value)

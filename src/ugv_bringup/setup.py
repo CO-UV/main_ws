@@ -1,4 +1,3 @@
-import os
 from glob import glob
 
 from setuptools import find_packages, setup
@@ -16,14 +15,12 @@ setup(
         ('share/' + package_name + '/launch', glob('launch/*.launch.py')),
         ('share/' + package_name + '/config', glob('config/*.yaml')),
         ('share/' + package_name + '/rviz', glob('rviz/*.rviz')),
-        (os.path.join('share', package_name, 'models', 'ugv_diff'),
-            glob('models/ugv_diff/*')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
     maintainer='autonav009',
     maintainer_email='jskim010903@inha.edu',
-    description='Differential-drive UGV spawn and pure-pursuit path following for the warehouse.',
+    description='Nav2 global path planning and pure-pursuit path following for the UGV.',
     license='Apache-2.0',
     entry_points={
         'console_scripts': [
