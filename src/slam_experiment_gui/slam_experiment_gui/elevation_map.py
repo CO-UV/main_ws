@@ -12,7 +12,7 @@ from .horizontal_alignment import Cloud, read_cloud, write_cloud
 
 
 ALGORITHM_VERSION = 1
-NAV2_ALGORITHM_VERSION = 1
+NAV2_ALGORITHM_VERSION = 2
 MAX_GRID_CELLS = 25_000_000
 
 
@@ -138,11 +138,36 @@ def write_height16(path: Path, values: np.ndarray) -> Dict:
     }
 
 
+def map_boundary_obstacles(known: np.ndarray, margin_cells: int) -> np.ndarray:
+    """Mapped cells within `margin_cells` of where the mapped area ends.
+
+    Only unknown space that reaches the grid border counts as the map edge.
+    Unknown pockets fully enclosed by mapped floor are occlusion holes -- the
+    camera simply never saw that patch of an otherwise continuous floor -- and
+    walling those off would carve up space the UGV can actually drive.
+
+    The grid is cropped to the observed extent, so the array border itself is
+    the end of the map even where no unknown cell sits beyond it; padding the
+    input with unknown makes that case fall out of the same flood fill.
+    """
+    if margin_cells <= 0:
+        return np.zeros(known.shape, dtype=bool)
+    unknown = np.pad(~known, 1, constant_values=True).astype(np.uint8)
+    _, labels = cv2.connectedComponents(unknown, connectivity=4)
+    outside = (labels == labels[0, 0]).astype(np.uint8)
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * margin_cells + 1, 2 * margin_cells + 1)
+    )
+    grown = cv2.dilate(outside, kernel) > 0
+    return grown[1:-1, 1:-1] & known
+
+
 def classify_traversability(
     layers: Dict[str, np.ndarray],
     max_step_height: float = 0.30,
     max_roughness: float = 0.50,
     min_obstacle_cells: int = 2,
+    boundary_margin_cells: int = 0,
 ) -> Tuple[np.ndarray, Dict]:
     """Classify the 2.5D surface as a Nav2-style occupancy grid.
 
@@ -196,6 +221,11 @@ def classify_traversability(
         removed_cells = int(obstacle.sum() - filtered.sum())
         obstacle = filtered
 
+    # Applied after the noise filter so the boundary band, which is large by
+    # construction, cannot rescue speckles that touch it.
+    boundary = map_boundary_obstacles(known, boundary_margin_cells)
+    obstacle = obstacle | boundary
+
     occupancy = np.full(elevation.shape, -1, dtype=np.int8)
     occupancy[known] = 0
     occupancy[obstacle] = 100
@@ -207,6 +237,8 @@ def classify_traversability(
         "max_roughness_m": max_roughness,
         "min_obstacle_component_cells": min_obstacle_cells,
         "removed_isolated_obstacle_cells": removed_cells,
+        "boundary_margin_cells": int(boundary_margin_cells),
+        "boundary_obstacle_cells": int(boundary.sum()),
     }
     return occupancy, details
 
@@ -231,6 +263,7 @@ def _nav2_cache_key(
     max_step_height: float,
     max_roughness: float,
     min_obstacle_cells: int,
+    boundary_margin_m: float,
 ) -> Dict:
     stat = height_map_path.stat()
     return {
@@ -240,6 +273,7 @@ def _nav2_cache_key(
         "max_step_height_m": max_step_height,
         "max_roughness_m": max_roughness,
         "min_obstacle_component_cells": min_obstacle_cells,
+        "boundary_margin_m": boundary_margin_m,
     }
 
 
@@ -248,9 +282,21 @@ def build_nav2_map(
     max_step_height: float = 0.30,
     max_roughness: float = 0.50,
     min_obstacle_cells: int = 2,
+    boundary_margin_m: float = 0.10,
     regenerate: bool = False,
 ) -> Tuple[Path, Dict]:
-    """Convert cached 2.5D layers to a map_server PGM/YAML pair."""
+    """Convert cached 2.5D layers to a map_server PGM/YAML pair.
+
+    `boundary_margin_m` walls off a band just inside the edge of the mapped
+    area, because nothing was observed beyond that edge and the planner should
+    not route through it.
+
+    The band only has to declare the edge as an obstacle: Nav2 then keeps the
+    footprint a further robot_radius away from it (hard) plus the inflation
+    gradient (soft), so two cells is already a firm keep-out. Making the band
+    itself thick just deletes drivable floor -- on a 2 x 3.4 m map a 0.25 m
+    band removed half the free space.
+    """
     map_2p5d_dir = map_2p5d_dir.resolve()
     height_map_path = map_2p5d_dir / "height_map.npz"
     source_metadata_path = map_2p5d_dir / "metadata.json"
@@ -262,6 +308,8 @@ def build_nav2_map(
         raise ValueError("Traversability thresholds must be positive")
     if min_obstacle_cells <= 0:
         raise ValueError("Minimum obstacle component size must be positive")
+    if boundary_margin_m < 0:
+        raise ValueError("Boundary margin cannot be negative")
 
     yaml_path = map_2p5d_dir / "nav2_map.yaml"
     pgm_path = map_2p5d_dir / "nav2_map.pgm"
@@ -271,6 +319,7 @@ def build_nav2_map(
         max_step_height,
         max_roughness,
         min_obstacle_cells,
+        boundary_margin_m,
     )
     if (
         not regenerate
@@ -300,7 +349,22 @@ def build_nav2_map(
         max_step_height=max_step_height,
         max_roughness=max_roughness,
         min_obstacle_cells=min_obstacle_cells,
+        boundary_margin_cells=int(round(boundary_margin_m / resolution)),
     )
+    classification["boundary_margin_m"] = boundary_margin_m
+    reclaimable = classification["free_cells"] + classification["boundary_obstacle_cells"]
+    if reclaimable > 0:
+        lost = classification["boundary_obstacle_cells"] / reclaimable
+        classification["boundary_free_loss_fraction"] = float(lost)
+        if lost > 0.30:
+            print(
+                f"Warning: the {boundary_margin_m:.2f} m map-edge band removed "
+                f"{lost * 100:.0f}% of the drivable cells. This map is "
+                f"{occupancy.shape[1] * resolution:.1f} x "
+                f"{occupancy.shape[0] * resolution:.1f} m; lower "
+                "--boundary-margin if the planner cannot find a route.",
+                flush=True,
+            )
 
     _write_binary_pgm(pgm_path, occupancy)
     yaml_text = (

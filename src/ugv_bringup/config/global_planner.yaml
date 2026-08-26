@@ -33,7 +33,10 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
-        inflation_radius: 0.50
+        # Half the previous 0.50 m: the old band pushed paths so far from
+        # walls that narrow routes were refused. The robot_radius above still
+        # keeps the footprint itself out of obstacles.
+        inflation_radius: 0.25
       always_send_full_costmap: true
 
 ugv_global_path_requester:

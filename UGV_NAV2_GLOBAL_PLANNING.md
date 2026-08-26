@@ -34,9 +34,9 @@ RViz 표시는 다음 의미다.
 - RGB 점군: 지형을 사람이 식별하기 위한 원본 색상 기준면
 - 파랑/빨강 사각형과 라벨: SLAM 중 확정된 ArUco 마커(`ugv` / `survivor`).
   맵과 동일한 수평 정합 변환을 받은 위치다 — [ARUCO_MARKER_MAPPING.md](ARUCO_MARKER_MAPPING.md) 참고
-- 반투명 costmap 색상: 검정 장애물에서 0.50 m까지 적용되는 inflation 비용
+- 반투명 costmap 색상: 검정 장애물에서 0.25 m까지 적용되는 inflation 비용
 
-RViz Displays 패널의 **Obstacle Padding (0.50 m)** 항목으로 패딩 표시만 따로
+RViz Displays 패널의 **Obstacle Padding (0.25 m)** 항목으로 패딩 표시만 따로
 켜고 끌 수 있다. 이 레이어는 원본 PGM을 변경한 결과가 아니라 Nav2 global
 costmap이 차량 반경과 inflation 설정을 적용해 실시간 발행한 지도다.
 
@@ -53,8 +53,33 @@ costmap이 차량 반경과 inflation 설정을 적용해 실시간 발행한 �
 - 8방향 연결 장애물 성분이 2셀 미만이면 단발성 노이즈로 제거
 
 현재 맵에는 RTAB-Map 누적 높이 휨이 있으므로 완만한 전역 높이 변화는 장애물로
-분류하지 않는다. 차량 반경 0.22 m와 inflation 반경 0.50 m는 정적 맵을 만드는
+분류하지 않는다. 차량 반경 0.22 m와 inflation 반경 0.25 m는 정적 맵을 만드는
 단계가 아니라 Nav2 global costmap에서 적용한다.
+
+## 맵 경계 패딩
+
+관측되지 않은 영역 너머로는 주행하면 안 되므로, 맵이 끝나는 경계 안쪽
+`boundary_margin`(기본 0.10 m) 만큼을 장애물로 표시한다.
+
+밴드 자체는 두꺼울 필요가 없다. "여기가 맵 끝"이라고 선언만 하면 Nav2가 그
+위에 차량 반경(0.22 m, 하드)과 inflation(0.25 m, 소프트)을 얹기 때문이다.
+기본값 0.10 m면 **로봇 중심이 맵 끝에서 최소 0.32 m 떨어진다.**
+
+밴드를 키우면 주행 가능 면적이 빠르게 줄어든다. 2.0 × 3.4 m 실측 맵 기준:
+
+| `boundary_margin` | 주행 가능 셀 유지율 | 맵 끝에서 최소 이격 |
+|---:|---:|---:|
+| 0 (끄기) | 100% | 없음 |
+| 0.05 m | 89% | 0.27 m |
+| **0.10 m (기본)** | **76%** | **0.32 m** |
+| 0.25 m | 47% | 0.47 m |
+
+밴드가 주행 가능 셀의 30%를 넘게 잡아먹으면 실행 로그에 경고가 출력된다.
+경로를 못 찾으면 이 값부터 줄인다.
+
+**격자 테두리와 연결된 미지 영역만** 맵의 끝으로 본다. 바닥 한가운데 가림으로
+생긴 미지 구멍은 경계가 아니라 관측 공백이므로 벽으로 만들지 않는다. RGB-D
+비행에서는 그런 구멍이 흔해서, 전부 막으면 실제로 주행 가능한 공간이 잘려나간다.
 
 출력은 각 맵 폴더 아래 다음 위치에 캐시된다.
 
@@ -84,8 +109,12 @@ ros2 run slam_experiment_gui slam_map_viewer MAP/rtabmap.db \
   --nav2-plan \
   --max-step-height 0.30 \
   --max-roughness 0.50 \
-  --min-obstacle-cells 2
+  --min-obstacle-cells 2 \
+  --boundary-margin 0.10
 ```
+
+장애물 inflation은 정적 맵이 아니라 Nav2 설정이므로
+`src/ugv_bringup/config/global_planner.yaml`의 `inflation_radius`에서 바꾼다.
 
 ## ROS 인터페이스
 

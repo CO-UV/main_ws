@@ -421,6 +421,13 @@ def parse_arguments(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--max-step-height", type=float, default=0.30)
     parser.add_argument("--max-roughness", type=float, default=0.50)
     parser.add_argument("--min-obstacle-cells", type=int, default=2)
+    parser.add_argument(
+        "--boundary-margin",
+        type=float,
+        default=0.10,
+        help="Metres of no-go band just inside the edge of the mapped "
+        "area; Nav2 adds robot_radius and inflation on top. 0 disables it",
+    )
     parser.add_argument("--no-rviz", action="store_true")
     parser.add_argument(
         "--topic",
@@ -481,6 +488,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     max_step_height=args.max_step_height,
                     max_roughness=args.max_roughness,
                     min_obstacle_cells=args.min_obstacle_cells,
+                    boundary_margin_m=args.boundary_margin,
                     regenerate=args.regenerate,
                 )
                 # RGB is more useful than elevation coloring when manually
