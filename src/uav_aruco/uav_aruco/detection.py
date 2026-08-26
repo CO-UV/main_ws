@@ -35,8 +35,15 @@ class MarkerDetector:
     #: stored detection can always be traced back to how it was produced.
     name = "abstract"
 
-    def detect(self, gray: np.ndarray) -> Tuple[List[MarkerObservation], int]:
-        """Return (observations, rejected_candidate_count)."""
+    def detect(self, gray: np.ndarray) -> Tuple[List[MarkerObservation], List[np.ndarray]]:
+        """Return (observations, rejected_candidates).
+
+        A rejected candidate is a marker-shaped quad whose code could not be
+        read -- its (4, 2) image corners. They are worth reporting: a marker
+        clipped by the frame edge shows up here and nowhere else, which is
+        the difference between "no marker in view" and "the marker is in view
+        but cut in half".
+        """
         raise NotImplementedError
 
 
@@ -67,7 +74,7 @@ class OpenCvArucoDetector(MarkerDetector):
 
             self._detect_raw = _detect_raw
 
-    def detect(self, gray: np.ndarray) -> Tuple[List[MarkerObservation], int]:
+    def detect(self, gray: np.ndarray) -> Tuple[List[MarkerObservation], List[np.ndarray]]:
         corners, ids, rejected = self._detect_raw(gray)
         observations: List[MarkerObservation] = []
         if ids is not None:
@@ -78,7 +85,11 @@ class OpenCvArucoDetector(MarkerDetector):
                         corners=np.asarray(marker_corners, dtype=np.float32).reshape(4, 2),
                     )
                 )
-        return observations, 0 if rejected is None else len(rejected)
+        candidates = [
+            np.asarray(item, dtype=np.float32).reshape(4, 2)
+            for item in (rejected or [])
+        ]
+        return observations, candidates
 
 
 def object_points(marker_length: float) -> np.ndarray:
@@ -145,3 +156,20 @@ def parse_allowed_ids(raw: str) -> set:
 
 def is_allowed(marker_id: int, allowed: Sequence[int]) -> bool:
     return -1 in allowed or marker_id in allowed
+
+
+def touches_border(corners, width: int, height: int, margin: int = 3) -> bool:
+    """Whether a candidate runs into the edge of the image.
+
+    ArUco needs the whole marker plus its white quiet zone, so one hanging off
+    the frame is never decoded -- it is only ever a rejected candidate. That is
+    a different problem from a marker that is not there, and the only place it
+    can be seen is here.
+    """
+    points = np.asarray(corners, dtype=np.float32).reshape(-1, 2)
+    return bool(
+        points[:, 0].min() <= margin
+        or points[:, 1].min() <= margin
+        or points[:, 0].max() >= width - 1 - margin
+        or points[:, 1].max() >= height - 1 - margin
+    )

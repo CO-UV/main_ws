@@ -60,6 +60,7 @@ from .confirmation import ConfirmationTracker, Sighting
 from .odom_source import PoseHistory
 from .detection import (
     OpenCvArucoDetector,
+    touches_border,
     is_allowed,
     object_points,
     parse_allowed_ids,
@@ -242,6 +243,8 @@ class ArucoDetectorNode(Node):
         self._window_frames = 0
         self._window_marker_frames = 0
         self._window_ids = {}
+        self._window_rejected = 0
+        self._window_clipped = 0
         self._odom_restarting = False
         self._odom_settled_after = 0.0
 
@@ -458,6 +461,12 @@ class ArucoDetectorNode(Node):
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         observations, rejected = self.detector.detect(gray)
+        height, width = gray.shape[:2]
+        clipped = sum(
+            1 for candidate in rejected if touches_border(candidate, width, height)
+        )
+        self._window_rejected += len(rejected)
+        self._window_clipped += clipped
 
         poses = PoseArray()
         poses.header = msg.header
@@ -476,7 +485,7 @@ class ArucoDetectorNode(Node):
         if n_drawn:
             self._window_marker_frames += 1
 
-        self._draw_hud(frame, n_drawn, rejected)
+        self._draw_hud(frame, n_drawn, len(rejected), clipped)
 
         self.poses_pub.publish(poses)
         debug_msg = self.bridge.cv2_to_imgmsg(frame, encoding="bgr8")
@@ -856,9 +865,13 @@ class ArucoDetectorNode(Node):
         frames = self._window_frames
         seen = self._window_marker_frames
         ids = self._window_ids
+        rejected = self._window_rejected
+        clipped = self._window_clipped
         self._window_frames = 0
         self._window_marker_frames = 0
         self._window_ids = {}
+        self._window_rejected = 0
+        self._window_clipped = 0
 
         if frames == 0:
             self.get_logger().warning(
@@ -874,6 +887,14 @@ class ArucoDetectorNode(Node):
             parts.append(f"marker in {seen} ({detail})")
         else:
             parts.append("no marker in any frame")
+        if rejected:
+            # Marker-shaped quads OpenCV could not read a code from. Reported
+            # as a count, not a diagnosis: on the runs measured so far most of
+            # these were small background shapes, not the marker.
+            note = f"{rejected} shapes rejected as unreadable"
+            if clipped:
+                note += f" ({clipped} at the frame edge)"
+            parts.append(note)
 
         progress = self.tracker.progress()
         if progress:
@@ -954,10 +975,12 @@ class ArucoDetectorNode(Node):
             ty = top + lh * (i + 1) - 4
             cv2.putText(frame, text, (x + pad, ty), font, scale, color, thick, cv2.LINE_AA)
 
-    def _draw_hud(self, frame, n_markers, n_rejected):
+    def _draw_hud(self, frame, n_markers, n_rejected, n_clipped=0):
         confirmed = len(marker_log.latest_per_marker(self._confirmed))
         txt = (
-            f"markers: {n_markers}   rejected: {n_rejected}   "
+            f"markers: {n_markers}   rejected: {n_rejected}"
+            + (f" ({n_clipped} at edge)" if n_clipped else "")
+            + "   "
             f"confirmed: {confirmed}"
         )
         if self.K is None:
