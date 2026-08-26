@@ -195,6 +195,10 @@ class ArucoDetectorNode(Node):
 
         # Where confirmed markers are appended. Empty disables persistence.
         self.declare_parameter("marker_log_path", "")
+        # How often to state what the detector is seeing. Without it a run that
+        # confirms nothing leaves no record of whether a marker was ever in
+        # view, which is not something the log should leave you guessing at.
+        self.declare_parameter("status_period_seconds", 5.0)
 
         self.bridge = CvBridge()
         self.marker_length = float(self.get_parameter("marker_length").value)
@@ -233,6 +237,11 @@ class ArucoDetectorNode(Node):
         self._odom_lost = False
         self._odom_outages = 0
         self._odom_restarts = 0
+        self._tf_disagreements = 0
+        self._drop_reason = None
+        self._window_frames = 0
+        self._window_marker_frames = 0
+        self._window_ids = {}
         self._odom_restarting = False
         self._odom_settled_after = 0.0
 
@@ -291,6 +300,9 @@ class ArucoDetectorNode(Node):
             )
         self.create_timer(0.05, self._resolve_pending)
         self.create_timer(1.0, self._publish_markers)
+        self.status_period = float(self.get_parameter("status_period_seconds").value)
+        if self.status_period > 0.0:
+            self.create_timer(self.status_period, self._report_status)
 
         allow = "all" if -1 in self.allowed_ids else sorted(self.allowed_ids)
         self.get_logger().info(
@@ -456,6 +468,13 @@ class ArucoDetectorNode(Node):
                 continue
             self._handle_observation(frame, observation, msg, stamp, poses)
             n_drawn += 1
+            self._window_ids[observation.marker_id] = (
+                self._window_ids.get(observation.marker_id, 0) + 1
+            )
+
+        self._window_frames += 1
+        if n_drawn:
+            self._window_marker_frames += 1
 
         self._draw_hud(frame, n_drawn, rejected)
 
@@ -574,23 +593,47 @@ class ArucoDetectorNode(Node):
         take from TF: the camera's mounting on the body (static, owned by
         robot_state_publisher) is a transform lookup, while the body's odometry
         pose comes from the odometry topic RTAB-Map itself records. Returns
-        None while either piece is unavailable for this sighting's stamp.
+        Returns (pose, None) or (None, reason) -- naming which of the two
+        pieces was missing, because they fail for entirely different reasons
+        and a message blaming the wrong one sends you looking in the wrong
+        place.
         """
         mount = self._lookup(self.odom_child_frame, item.frame_id, item.time)
         if mount is None:
-            return None
+            return None, (
+                f"no {self.odom_child_frame} -> {item.frame_id} transform "
+                f"(is robot_state_publisher running, and does the image's "
+                f"frame_id exist in the URDF?)"
+            )
         if self.odom_from_topic:
             base = self.odom_history.pose_at(item.stamp, self.max_odom_gap)
             if base is None:
-                return None
+                return None, (
+                    f"no pose on '{self.get_parameter('odom_topic').value}' "
+                    f"covering this stamp"
+                )
             self._cross_check_odom(item, base)
         else:
             base = self._lookup(
                 self.reference_frame, self.odom_child_frame, item.time
             )
             if base is None:
-                return None
-        return geometry.compose(base[0], base[1], mount[0], mount[1])
+                return None, (
+                    f"no {self.reference_frame} -> {self.odom_child_frame} "
+                    f"transform"
+                )
+        return geometry.chain(base, mount), None
+
+    def _latest_tf_stamp(self):
+        """Stamp of the newest reference->child transform, or None."""
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                self.reference_frame, self.odom_child_frame, Time()
+            )
+        except Exception:  # noqa: BLE001 -- tf2 raises several unrelated types
+            return None
+        stamp = transform.header.stamp
+        return stamp.sec + stamp.nanosec * 1e-9
 
     def _cross_check_odom(self, item, base):
         """Report a TF tree that disagrees with the odometry topic.
@@ -610,19 +653,36 @@ class ArucoDetectorNode(Node):
         if from_tf is None:
             return
         error = float(np.linalg.norm(from_tf[0] - base[0]))
-        if error > self.cross_check_m:
-            self.get_logger().error(
-                f"TF disagrees with the odometry topic by {error:.2f} m for "
-                f"{self.reference_frame} -> {self.odom_child_frame} at "
-                f"t={item.stamp:.3f}: topic says "
-                f"({base[0][0]:+.2f}, {base[0][1]:+.2f}, {base[0][2]:+.2f}), TF "
-                f"says ({from_tf[0][0]:+.2f}, {from_tf[0][1]:+.2f}, "
-                f"{from_tf[0][2]:+.2f}). Check with `ros2 node list` whether "
-                f"anything besides visual odometry publishes a transform for "
-                f"'{self.odom_child_frame}'. Markers use the topic and stay "
-                f"correct; anything reading TF, RViz included, does not.",
-                throttle_duration_sec=10.0,
+        if error <= self.cross_check_m:
+            return
+
+        # Say which of the two it is rather than naming one cause. A transform
+        # stream that trails the topic reads as a disagreement of exactly the
+        # distance travelled meanwhile, and is a different problem from two
+        # publishers writing different values for the same instant.
+        newest = self._latest_tf_stamp()
+        if newest is not None and item.stamp - newest > self.max_odom_gap:
+            reason = (
+                f"TF is {item.stamp - newest:.2f}s behind the odometry topic "
+                f"(newest transform t={newest:.3f}), so it is still reporting "
+                f"where the robot was, not where it is"
             )
+        else:
+            reason = (
+                f"TF holds a different value at the same instant; check with "
+                f"`ros2 node list` whether anything besides visual odometry "
+                f"publishes a transform for '{self.odom_child_frame}'"
+            )
+        self.get_logger().error(
+            f"TF disagrees with the odometry topic by {error:.2f} m for "
+            f"{self.reference_frame} -> {self.odom_child_frame} at "
+            f"t={item.stamp:.3f}: topic says "
+            f"({base[0][0]:+.2f}, {base[0][1]:+.2f}, {base[0][2]:+.2f}), TF "
+            f"says ({from_tf[0][0]:+.2f}, {from_tf[0][1]:+.2f}, "
+            f"{from_tf[0][2]:+.2f}). {reason}. Markers use the topic and stay "
+            f"correct; anything reading TF, RViz included, does not.",
+            throttle_duration_sec=10.0,
+        )
 
     def _resolve_pending(self):
         if not self._pending:
@@ -630,24 +690,27 @@ class ArucoDetectorNode(Node):
         latest = self.latest_image_stamp
         still_pending = []
         for item in self._pending:
-            resolved = self._camera_pose(item)
+            resolved, reason = self._camera_pose(item)
             if resolved is None:
                 if latest is not None and latest - item.stamp > self.tf_timeout:
                     self._dropped_for_tf += 1
-                    source = (
-                        "odometry topic" if self.odom_from_topic else "TF"
-                    )
+                    self._drop_reason = reason
                     self.get_logger().warning(
-                        f"No {self.reference_frame} pose from the {source} for "
-                        f"marker {item.marker_id} at t={item.stamp:.3f}; "
-                        f"dropped {self._dropped_for_tf} sightings so far",
+                        f"Cannot place marker {item.marker_id} seen at "
+                        f"t={item.stamp:.3f}: {reason}. Dropped "
+                        f"{self._dropped_for_tf} sightings so far.",
                         throttle_duration_sec=5.0,
                     )
                     continue
                 still_pending.append(item)
                 continue
 
-            position, orientation = resolved
+            # The camera's pose is only two thirds of the path: the sighting
+            # itself is the last link, and without it the "marker" is recorded
+            # wherever the camera was.
+            position, orientation = geometry.chain(
+                resolved, (item.position, item.orientation)
+            )
             confirmation = self.tracker.add(
                 Sighting(
                     marker_id=item.marker_id,
@@ -785,6 +848,68 @@ class ArucoDetectorNode(Node):
             array.markers.append(label)
         if array.markers:
             self.markers_pub.publish(array)
+
+    def _report_status(self):
+        """State what the detector is seeing, so silence is never ambiguous."""
+        frames = self._window_frames
+        seen = self._window_marker_frames
+        ids = self._window_ids
+        self._window_frames = 0
+        self._window_marker_frames = 0
+        self._window_ids = {}
+
+        if frames == 0:
+            self.get_logger().warning(
+                f"No images in the last {self.status_period:.0f}s on "
+                f"'{self.get_parameter('image_topic').value}'. Nothing can be "
+                f"detected until they arrive."
+            )
+            return
+
+        parts = [f"{frames} frames"]
+        if seen:
+            detail = ", ".join(f"id {key} x{ids[key]}" for key in sorted(ids))
+            parts.append(f"marker in {seen} ({detail})")
+        else:
+            parts.append("no marker in any frame")
+
+        progress = self.tracker.progress()
+        if progress:
+            holds = ", ".join(
+                f"{marker_id} {held:.1f}/{self.tracker.hold_seconds:.1f}s "
+                f"({count} samples)" + (" CONFIRMED" if done else "")
+                for marker_id, (held, count, done) in sorted(progress.items())
+            )
+            parts.append(f"holding: {holds}")
+        elif seen:
+            # Seen every frame yet holding nothing means the sightings are not
+            # reaching the tracker -- no intrinsics, or no odometry for them.
+            parts.append("holding: nothing")
+
+        health = []
+        if self.K is None:
+            health.append("NO camera_info -> no PnP, nothing can be held")
+        if self.odom_from_topic and len(self.odom_history) == 0:
+            health.append(
+                f"NO odometry on '{self.get_parameter('odom_topic').value}'"
+            )
+        elif self._odom_lost:
+            health.append("odometry lost")
+        if self._pending:
+            health.append(f"{len(self._pending)} awaiting a pose")
+        if self._dropped_for_tf and self._drop_reason:
+            health.append(f"dropping sightings: {self._drop_reason}")
+        for label, count in (
+            ("dropped so far", self._dropped_for_tf),
+            ("refused as too scattered", self._rejected_for_spread),
+            ("odometry restarts", self._odom_restarts),
+        ):
+            if count:
+                health.append(f"{count} {label}")
+        if health:
+            parts.append(" | ".join(health))
+
+        self.get_logger().info(f"aruco {self.status_period:.0f}s: " + "; ".join(parts))
 
     def _sample_depth(self, cx, cy):
         if not self.use_depth or self.latest_depth is None:

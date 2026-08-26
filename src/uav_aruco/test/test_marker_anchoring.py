@@ -24,11 +24,24 @@ MOUNT_ROTATION = geometry.quaternion_from_matrix(
 
 
 def anchor(base_position, base_orientation, marker_in_camera):
-    """What the node computes: odom -> base -> camera -> marker."""
-    camera = geometry.compose(
-        base_position, base_orientation, MOUNT_TRANSLATION, MOUNT_ROTATION
-    )
-    return geometry.compose(camera[0], camera[1], marker_in_camera, IDENTITY)[0]
+    """The path the node walks: odom -> base -> camera -> marker.
+
+    Calls the same helper the node does rather than restating the arithmetic.
+    An earlier version of this file recomputed it here, and so kept passing
+    while the node itself had dropped the last link of the chain.
+    """
+    return geometry.chain(
+        (base_position, base_orientation),
+        (MOUNT_TRANSLATION, MOUNT_ROTATION),
+        (marker_in_camera, IDENTITY),
+    )[0]
+
+
+def camera_only(base_position, base_orientation):
+    """Where the camera is -- the chain stopped one link short."""
+    return geometry.chain(
+        (base_position, base_orientation), (MOUNT_TRANSLATION, MOUNT_ROTATION)
+    )[0]
 
 
 def test_a_marker_under_a_flying_camera_lands_under_the_camera():
@@ -98,3 +111,18 @@ def test_a_yawed_camera_places_the_marker_in_the_rotated_direction():
     # optical +x is base -y; yawed +90 deg that becomes odom +x.
     assert marker[0] == pytest.approx(0.30 - 0.0325, abs=0.01)
     assert marker[2] == pytest.approx(-0.1006 - 1.05, abs=0.01)
+
+
+def test_the_sighting_is_the_last_link_and_must_not_be_dropped():
+    """Stopping at the camera records where the camera was, not the marker.
+
+    Caught by feeding a synthetic marker through the running node: it logged
+    (+0.021, +0.033, -0.101) -- the mount offset alone, with the measured
+    1.065 m range missing entirely.
+    """
+    observation = np.array([0.0, 0.0, 1.05])
+    stopped_short = camera_only(np.zeros(3), IDENTITY)
+    full = anchor(np.zeros(3), IDENTITY, observation)
+    assert stopped_short[2] == pytest.approx(-0.1006, abs=1e-4)
+    assert full[2] == pytest.approx(-0.1006 - 1.05, abs=1e-4)
+    assert np.linalg.norm(full - stopped_short) == pytest.approx(1.05)

@@ -129,6 +129,12 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument("tf_timeout_seconds", default_value="1.0"),
         DeclareLaunchArgument(
+            "status_period_seconds",
+            default_value="5.0",
+            description="How often to log what the detector is seeing; "
+            "0 disables.",
+        ),
+        DeclareLaunchArgument(
             "marker_log_path",
             default_value="",
             description="JSONL file confirmed markers append to; empty disables saving.",
@@ -165,6 +171,7 @@ def generate_launch_description():
                 "max_gap_seconds": _float("max_gap_seconds"),
                 "min_samples": _int("min_samples"),
                 "tf_timeout_seconds": _float("tf_timeout_seconds"),
+                "status_period_seconds": _float("status_period_seconds"),
                 "marker_log_path": _str("marker_log_path"),
             }
         ],

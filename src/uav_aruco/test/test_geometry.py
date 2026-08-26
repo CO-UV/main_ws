@@ -93,3 +93,26 @@ def test_zero_quaternion_is_rejected():
         geometry.average_quaternion([[0.0, 0.0, 0.0, 0.0]])
     with pytest.raises(ValueError):
         geometry.average_quaternion([])
+
+
+def test_chain_of_one_is_that_transform():
+    translation, rotation = geometry.chain(
+        (np.array([1.0, 2.0, 3.0]), np.array([0.0, 0.0, 0.0, 1.0]))
+    )
+    assert translation == pytest.approx([1.0, 2.0, 3.0])
+    assert rotation == pytest.approx([0.0, 0.0, 0.0, 1.0])
+
+
+def test_chain_matches_composing_the_same_links_by_hand():
+    a = (np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, np.sin(0.4), np.cos(0.4)]))
+    b = (np.array([0.0, 2.0, 0.0]), np.array([np.sin(0.3), 0.0, 0.0, np.cos(0.3)]))
+    c = (np.array([0.0, 0.0, 3.0]), np.array([0.0, np.sin(0.2), 0.0, np.cos(0.2)]))
+    by_hand = geometry.compose(*geometry.compose(a[0], a[1], b[0], b[1]), c[0], c[1])
+    chained = geometry.chain(a, b, c)
+    assert chained[0] == pytest.approx(by_hand[0])
+    assert geometry.angle_between(chained[1], by_hand[1]) < 1e-12
+
+
+def test_chain_needs_at_least_one_transform():
+    with pytest.raises(ValueError):
+        geometry.chain()

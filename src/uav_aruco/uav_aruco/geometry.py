@@ -106,6 +106,24 @@ def compose(parent_translation, parent_rotation, child_translation, child_rotati
     return translation, normalize(multiply(parent_rotation, child_rotation))
 
 
+def chain(*transforms):
+    """Compose (translation, rotation) pairs, outermost parent first.
+
+    ``chain(odom_from_base, base_from_camera, camera_from_marker)`` is the
+    marker in the odometry frame. Spelling the whole path as one call is
+    deliberate: composing it in pieces is how a link gets dropped, and a
+    dropped link does not fail, it just reports the wrong place.
+    """
+    if not transforms:
+        raise ValueError("At least one transform is required")
+    translation, rotation = transforms[0]
+    for next_translation, next_rotation in transforms[1:]:
+        translation, rotation = compose(
+            translation, rotation, next_translation, next_rotation
+        )
+    return translation, rotation
+
+
 def average_quaternion(quaternions) -> np.ndarray:
     """Markley's average: principal eigenvector of sum(q q^T).
 

@@ -285,6 +285,37 @@ class MarkerDetector:
 
 ## 9. 진단
 
+### 무엇이 보이고 있는지는 로그가 말해준다
+
+검출 노드는 `status_period_seconds`(기본 5초)마다 지금 보고 있는 것을 남긴다.
+확정이 안 될 때 "마커가 안 보인 것"인지 "보이는데 3초를 못 채운 것"인지를
+로그만으로 구분할 수 있어야 하기 때문이다.
+
+```
+aruco 5s: 74 frames; marker in 74 (id 1 x74); holding: 1 2.1/3.0s (31 samples)
+aruco 5s: 74 frames; no marker in any frame
+aruco 5s: 74 frames; marker in 74 (id 1 x74); holding: nothing; dropping sightings: ...
+```
+
+`holding: nothing`인데 마커는 매 프레임 보인다면 sighting이 tracker까지
+가지 못하는 것이다. 같은 줄 뒤쪽에 이유가 붙는다.
+
+### 합성 데이터로 전체 경로 확인
+
+드론 없이 검출→PnP→좌표변환→확정 전체를 돌려볼 수 있다:
+
+```bash
+ros2 launch uav_slam robot_state_publisher.launch.py
+ros2 run uav_aruco aruco_detector_node --ros-args \
+    -p use_depth:=false -p marker_log_path:=/tmp/m.jsonl
+python3 src/uav_aruco/tools/synthetic_marker_feed.py
+```
+
+기록되는 좌표는 `(+0.021, +0.033, -0.101 - RANGE_M)`이어야 한다. 이 값이
+`(+0.021, +0.033, -0.101)`이면 마커 관측이 변환 사슬에서 빠진 것이다
+(= 카메라 위치를 마커로 기록하고 있다).
+
+
 | 증상 | 우선 확인할 항목 |
 |---|---|
 | 마커는 그려지는데 거리가 안 나옴 | CameraInfo 수신 여부. HUD에 `waiting camera_info` 표시 |
@@ -295,6 +326,9 @@ class MarkerDetector:
 | HUD `[odom restarts xN]` | odometry 공간이 N번 새로 시작됐다. 그 전 측정은 넘어오지 않는다 |
 | HUD `[waiting odom -> cannot place]` | `odom_topic`이 실제 발행 토픽과 다른지 확인 |
 | HUD `[too scattered xN]` | 확정은 됐지만 산포가 커서 거부됨. `max_position_spread_m` 참고 |
+| `TF is N s behind the odometry topic` | TF 스트림이 뒤처짐. 마커는 토픽을 쓰므로 정상이나 RViz 표시는 틀림 |
+| `TF holds a different value at the same instant` | `base_link` transform을 발행하는 다른 노드. `ros2 node list` 확인 |
+| `Cannot place marker N: no base_link -> ... transform` | robot_state_publisher, 그리고 영상 frame_id가 URDF에 있는지 |
 | `TF disagrees with the odometry topic` 오류 | `base_link` transform을 발행하는 다른 노드. `ros2 node list`로 UGV 잔여 노드 확인 |
 | 마커가 RViz에서 odom 원점 근처 바닥에 찍힘 | 위와 같은 원인. 2절 참고 |
 | `samples scatter ... not recorded` 경고 | `marker_length` 실측값, odometry 품질. 값 자체가 못 믿을 수준이라는 뜻 |
