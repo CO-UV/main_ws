@@ -14,6 +14,8 @@ setup(
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
         ('share/' + package_name + '/launch', glob('launch/*.launch.py')),
+        ('share/' + package_name + '/config', glob('config/*.yaml')),
+        ('share/' + package_name + '/rviz', glob('rviz/*.rviz')),
         (os.path.join('share', package_name, 'models', 'ugv_diff'),
             glob('models/ugv_diff/*')),
     ],
@@ -26,6 +28,7 @@ setup(
     entry_points={
         'console_scripts': [
             'pure_pursuit = ugv_bringup.pure_pursuit:main',
+            'global_path_requester = ugv_bringup.global_path_requester:main',
         ],
     },
 )

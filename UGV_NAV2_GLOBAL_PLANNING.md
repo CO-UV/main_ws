@@ -1,0 +1,111 @@
+# UGV용 2D 맵과 Nav2 글로벌 경로 계획
+
+## 현재 구현 범위
+
+GUI의 **UGV Nav2 경로** 버튼은 다음 파이프라인을 한 번에 실행한다.
+
+```text
+RTAB-Map DB
+  -> map_id별 수평 정합 및 경계 접합
+  -> 5 cm 2.5D elevation grid
+  -> Nav2용 2D OccupancyGrid(PGM + YAML)
+  -> map_server + global costmap + NavFn(A*) planner
+  -> RViz에서 시작점/목표점 입력
+  -> /planned_path 출력
+```
+
+현재는 **글로벌 경로 생성까지** 수행한다. 실제 UGV를 움직이려면 차량 위치를
+계속 갱신하는 localization과 Nav2 controller 또는 기존 pure-pursuit follower를
+별도로 연결해야 한다.
+
+## GUI 사용법
+
+1. SLAM 실험을 정상 종료해 `rtabmap.db`가 저장된 상태에서 **UGV Nav2 경로**를 누른다.
+2. 생성이 끝나고 RViz가 열리면 상단의 **2D Pose Estimate**를 선택한다.
+3. 흰색 주행 가능 영역에서 UGV 초기 위치를 누르고 드래그해 초기 방향을 지정한다.
+4. **2D Goal Pose**를 선택해 ArUco 마커에 접근할 위치와 방향을 지정한다.
+5. Nav2가 계산한 청록색 경로가 `/planned_path`로 표시된다.
+
+RViz 표시는 다음 의미다.
+
+- 흰색: 관측되어 주행 가능한 셀
+- 검정: 높이 단차로 판정된 장애물 셀
+- 회색: 관측되지 않은 미지 셀
+- RGB 점군: ArUco 위치를 사람이 식별하기 위한 원본 색상 기준면
+- 반투명 costmap 색상: 검정 장애물에서 0.50 m까지 적용되는 inflation 비용
+
+RViz Displays 패널의 **Obstacle Padding (0.50 m)** 항목으로 패딩 표시만 따로
+켜고 끌 수 있다. 이 레이어는 원본 PGM을 변경한 결과가 아니라 Nav2 global
+costmap이 차량 반경과 inflation 설정을 적용해 실시간 발행한 지도다.
+
+마커 자체가 검정 장애물 셀이라면 마커 중심이 아니라 UGV가 정지해야 할 인접한
+흰색 셀을 목표로 지정해야 한다.
+
+## 2D 점유 지도 생성 기준
+
+기본 grid 해상도는 0.05 m이다. 2.5D 셀에 유효한 포인트가 없으면 unknown,
+연속적인 표면이면 free로 둔다. 다음 조건은 occupied로 분류한다.
+
+- 인접 셀 높이 차가 0.30 m 초과
+- 한 셀의 높이 p90-p10 범위가 0.50 m 초과
+- 8방향 연결 장애물 성분이 2셀 미만이면 단발성 노이즈로 제거
+
+현재 맵에는 RTAB-Map 누적 높이 휨이 있으므로 완만한 전역 높이 변화는 장애물로
+분류하지 않는다. 차량 반경 0.22 m와 inflation 반경 0.50 m는 정적 맵을 만드는
+단계가 아니라 Nav2 global costmap에서 적용한다.
+
+출력은 각 맵 폴더 아래 다음 위치에 캐시된다.
+
+```text
+horizontal_aligned_auto/map_2p5d_r0p050_n2/
+  nav2_map.pgm
+  nav2_map.yaml
+  nav2_map_metadata.json
+  nav2_traversability.png
+```
+
+GUI에서 기존 맵 폴더를 불러온 뒤 **UGV Nav2 경로**를 누르면, 선택한 폴더의
+`rtabmap.db` 부모 경로를 기준으로 위 파일을 생성하거나 캐시에서 읽는다. 실행
+로그의 `Active Nav2 map source`와 `Active Nav2 YAML`에서 실제 선택 경로를 확인할
+수 있다.
+
+`/map`, `/planned_path`, Nav2 action은 UGV 시스템이 사용하는 전역 인터페이스라
+GUI 소유 Nav2 세션은 한 번에 하나만 활성화한다. 다른 폴더에서 버튼을 다시 누르면
+이전 GUI Nav2 세션을 정상 종료하고 새 폴더가 해당 인터페이스를 인계받는다. RViz
+창을 닫아도 그 창의 map server, planner, path requester와 점군 publisher가 함께
+종료되므로 이전 폴더의 지도가 다음 실행에 섞이지 않는다.
+
+CLI에서 임계값을 바꿀 수도 있다.
+
+```bash
+ros2 run slam_experiment_gui slam_map_viewer MAP/rtabmap.db \
+  --nav2-plan \
+  --max-step-height 0.30 \
+  --max-roughness 0.50 \
+  --min-obstacle-cells 2
+```
+
+## ROS 인터페이스
+
+| 역할 | 토픽/액션 | 타입 |
+|---|---|---|
+| 수동 초기 위치 입력 | `/initialpose` | `geometry_msgs/PoseWithCovarianceStamped` |
+| 수동 ArUco 목표 입력 | `/goal_pose` | `geometry_msgs/PoseStamped` |
+| Nav2 계획 요청 | `/compute_path_to_pose` | `nav2_msgs/action/ComputePathToPose` |
+| 생성된 글로벌 경로 | `/planned_path` | `nav_msgs/Path` |
+| 정적 지도 | `/map` | `nav_msgs/OccupancyGrid` |
+
+`global_path_requester`는 명시적으로 선택된 시작 pose를 Nav2 action의 `start`에
+넣고 `use_start=true`로 호출한다. 따라서 현재 단계에서는 AMCL이 없어도 사람이
+지정한 두 지점 사이의 글로벌 경로를 계산할 수 있다.
+
+## 자동 ArUco 연동 시 필요한 작업
+
+자동 탐색으로 전환할 때는 검출된 ArUco pose를 카메라 optical frame에서 `map`
+frame으로 TF 변환한 다음 `PoseStamped` 목표로 전달하면 된다. 실제 목표는 마커
+중심보다 UGV의 안전 정지 거리만큼 떨어진 접근 pose로 계산해야 한다.
+
+실차 localization이 준비되면 `broadcast_initial_tf`를 `false`로 바꾸고 AMCL 또는
+차량 localization이 제공하는 `map -> odom -> base_link` TF를 사용한다. 이후
+controller server를 추가하거나 기존 `ugv_bringup/pure_pursuit.py`가
+`/planned_path`를 추종하도록 연결할 수 있다.
