@@ -84,12 +84,27 @@ _ROLE_COLOR_DEFAULT = ColorRGBA(r=0.85, g=0.85, b=0.20, a=0.90)
 _MAX_PENDING = 600
 
 
+#: Variance rtabmap stamps on the first pose after odometry restarts. RTAB-Map
+#: itself keys its "Increment map id!" on this, so matching it means the marker
+#: log and the map agree on where one odometry space ends and the next begins.
+_ODOM_RESET_VARIANCE = 9999.0
+
+
 def _is_usable_odom(position, orientation) -> bool:
     """Reject the all-zero pose visual odometry publishes when it is lost."""
     values = np.asarray(tuple(position) + tuple(orientation), dtype=np.float64)
     if not np.all(np.isfinite(values)):
         return False
     return float(np.linalg.norm(np.asarray(orientation, dtype=np.float64))) > 1e-9
+
+
+def _is_odom_restart(covariance) -> bool:
+    """Whether this pose is the first one of a new odometry space."""
+    try:
+        variance = float(covariance[0])
+    except (IndexError, TypeError, ValueError):
+        return False
+    return bool(np.isfinite(variance) and variance >= _ODOM_RESET_VARIANCE)
 
 
 class _Pending:
@@ -155,7 +170,14 @@ class ArucoDetectorNode(Node):
         self.declare_parameter("odom_topic", "/vo/odom")
         self.declare_parameter("odom_source", "topic")
         self.declare_parameter("odom_child_frame", "base_link")
-        self.declare_parameter("max_odom_gap_seconds", 0.2)
+        # Odometry runs near 11 Hz here and drops the odd frame, so this has to
+        # span a two-frame drop (~0.27 s) or sightings across one are lost. At
+        # the speeds flown that is a few centimetres of interpolation error,
+        # well inside max_position_spread_m.
+        self.declare_parameter("max_odom_gap_seconds", 0.3)
+        # Seconds after an odometry restart during which TF and the topic are
+        # allowed to disagree while both catch up.
+        self.declare_parameter("cross_check_settle_seconds", 1.0)
         # Report when the topic pose and the TF pose disagree by more than this
         # (metres); 0 disables. A non-zero report means something else is
         # publishing a transform for the odometry child frame.
@@ -190,6 +212,9 @@ class ArucoDetectorNode(Node):
         self.odom_child_frame = str(self.get_parameter("odom_child_frame").value)
         self.max_odom_gap = float(self.get_parameter("max_odom_gap_seconds").value)
         self.cross_check_m = float(self.get_parameter("tf_cross_check_m").value)
+        self.cross_check_settle = float(
+            self.get_parameter("cross_check_settle_seconds").value
+        )
         self.max_spread_m = float(self.get_parameter("max_position_spread_m").value)
 
         log_path = str(self.get_parameter("marker_log_path").value).strip()
@@ -207,6 +232,9 @@ class ArucoDetectorNode(Node):
         self._odom_frames_checked = False
         self._odom_lost = False
         self._odom_outages = 0
+        self._odom_restarts = 0
+        self._odom_restarting = False
+        self._odom_settled_after = 0.0
 
         dictionary = str(self.get_parameter("dictionary").value)
         self.detector = OpenCvArucoDetector(dictionary)
@@ -336,34 +364,56 @@ class ArucoDetectorNode(Node):
             msg.pose.pose.position.y,
             msg.pose.pose.position.z,
         )
-        # Visual odometry runs with publish_null_when_lost, so a lost frame
-        # arrives as an all-zero pose rather than not at all. It is not a pose,
-        # and what follows it may be a restart into a fresh space, so drop the
-        # history and any run in progress instead of bridging across the break.
+        # Visual odometry runs with publish_null_when_lost, so a frame it could
+        # not solve arrives as an all-zero pose rather than not at all. That is
+        # not a pose, but it is also not the end of the odometry space: the
+        # usual case is a hiccup of one or two frames that recovers exactly
+        # where it left off. Skip the sample and let the gap speak for itself --
+        # sightings inside it find no pose and are dropped, and an outage longer
+        # than the tracker's max_gap breaks the run on its own.
         if not _is_usable_odom(position, orientation):
             self._on_odom_lost()
             return
 
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+        # A restart is the different thing. The poses that follow are in a new
+        # space, so nothing measured in the old one may be carried across it.
+        # Only the transition counts: the restart variance can be stamped on
+        # more than one pose, and acting on each would clear a history that has
+        # already been rebuilt in the new space.
+        restarting = _is_odom_restart(msg.pose.covariance)
+        if restarting and not self._odom_restarting:
+            self._on_odom_restart(stamp)
+        self._odom_restarting = restarting
+
         self._odom_lost = False
-        self.odom_history.add(
-            msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
-            position,
-            orientation,
-        )
+        self.odom_history.add(stamp, position, orientation)
 
     def _on_odom_lost(self):
         if self._odom_lost:
             return
         self._odom_lost = True
         self._odom_outages += 1
+        self.get_logger().warning(
+            f"Visual odometry could not solve this frame "
+            f"({self._odom_outages} outages so far). Sightings during the gap "
+            f"cannot be placed; a gap over "
+            f"{self.tracker.max_gap_seconds:.2f}s also restarts the hold.",
+            throttle_duration_sec=5.0,
+        )
+
+    def _on_odom_restart(self, stamp):
+        self._odom_restarts += 1
+        self._odom_settled_after = stamp + self.cross_check_settle
         self.odom_history.clear()
         interrupted = self.tracker.reset()
         self._pending.clear()
         detail = f", interrupting marker {interrupted}" if interrupted else ""
         self.get_logger().warning(
-            f"Visual odometry reported lost ({self._odom_outages} so far)"
-            f"{detail}. Markers cannot be placed until it recovers.",
-            throttle_duration_sec=5.0,
+            f"Visual odometry restarted ({self._odom_restarts} so far)"
+            f"{detail}. Everything measured before this is in the previous "
+            f"odometry space and is not carried across."
         )
 
     def _check_odom_frames(self, msg):
@@ -545,11 +595,14 @@ class ArucoDetectorNode(Node):
     def _cross_check_odom(self, item, base):
         """Report a TF tree that disagrees with the odometry topic.
 
-        They describe the same pose, so a disagreement means another publisher
-        has taken over the odometry child frame -- the failure that put markers
-        near the odometry origin instead of under the camera.
+        They should describe the same pose. A lasting disagreement means the
+        two have come apart -- another publisher owning the odometry child
+        frame, or a transform stream that has stopped advancing -- which is the
+        failure that put markers near the odometry origin instead of under the
+        camera. A brief one around a restart is just the two catching up, so
+        the window after a restart is not checked.
         """
-        if self.cross_check_m <= 0.0:
+        if self.cross_check_m <= 0.0 or item.stamp < self._odom_settled_after:
             return
         from_tf = self._lookup(
             self.reference_frame, self.odom_child_frame, item.time
@@ -564,9 +617,10 @@ class ArucoDetectorNode(Node):
                 f"t={item.stamp:.3f}: topic says "
                 f"({base[0][0]:+.2f}, {base[0][1]:+.2f}, {base[0][2]:+.2f}), TF "
                 f"says ({from_tf[0][0]:+.2f}, {from_tf[0][1]:+.2f}, "
-                f"{from_tf[0][2]:+.2f}). Something else is publishing a "
-                f"transform for '{self.odom_child_frame}'. Markers use the "
-                f"topic and stay correct; anything reading TF does not.",
+                f"{from_tf[0][2]:+.2f}). Check with `ros2 node list` whether "
+                f"anything besides visual odometry publishes a transform for "
+                f"'{self.odom_child_frame}'. Markers use the topic and stay "
+                f"correct; anything reading TF, RViz included, does not.",
                 throttle_duration_sec=10.0,
             )
 
@@ -782,7 +836,9 @@ class ArucoDetectorNode(Node):
         if self.K is None:
             txt += "   [waiting camera_info -> no PnP range]"
         if self._odom_lost:
-            txt += "   [odom LOST -> cannot place]"
+            txt += "   [odom lost -> cannot place]"
+        elif self._odom_restarts:
+            txt += f"   [odom restarts x{self._odom_restarts}]"
         elif self.odom_from_topic and len(self.odom_history) == 0:
             txt += "   [waiting odom -> cannot place]"
         if self._rejected_for_spread:

@@ -89,9 +89,15 @@ def generate_launch_description():
         DeclareLaunchArgument("odom_child_frame", default_value="base_link"),
         DeclareLaunchArgument(
             "max_odom_gap_seconds",
-            default_value="0.2",
+            default_value="0.3",
             description="Largest odometry gap a sighting may be interpolated "
             "across; wider gaps drop the sighting instead of guessing.",
+        ),
+        DeclareLaunchArgument(
+            "cross_check_settle_seconds",
+            default_value="1.0",
+            description="Seconds after an odometry restart where TF and the "
+            "topic may disagree while both catch up.",
         ),
         DeclareLaunchArgument(
             "tf_cross_check_m",
@@ -153,6 +159,7 @@ def generate_launch_description():
                 "odom_child_frame": LaunchConfiguration("odom_child_frame"),
                 "max_odom_gap_seconds": _float("max_odom_gap_seconds"),
                 "tf_cross_check_m": _float("tf_cross_check_m"),
+                "cross_check_settle_seconds": _float("cross_check_settle_seconds"),
                 "max_position_spread_m": _float("max_position_spread_m"),
                 "hold_seconds": _float("hold_seconds"),
                 "max_gap_seconds": _float("max_gap_seconds"),

@@ -57,13 +57,24 @@ odometry 성분이 사라진다. 그러면 마커는 카메라 아래가 아니�
 마커는 토픽 값을 쓰므로 그대로 맞지만, **TF를 읽는 다른 모든 것(RViz 포함)은
 틀린 상태**라는 뜻이므로 원인을 찾아야 한다.
 
-### odometry가 끊길 때
+### odometry가 끊길 때 — 딸꾹질과 재시작은 다르다
 
 visual odometry는 `publish_null_when_lost=true`로 돌기 때문에, tracking을 잃으면
-메시지가 안 오는 게 아니라 **pose가 전부 0인 메시지**가 온다. 이건 pose가 아니고,
-그 뒤에 reset이 따라올 수 있다(=좌표계가 새로 시작된다). 그래서 null을 받으면
-odometry 이력과 진행 중이던 run을 모두 버리고 회복을 기다린다. 끊긴 구간을 사이에
-두고 보간하거나, reset 전후 표본을 하나의 중앙값으로 섞지 않기 위해서다.
+메시지가 안 오는 게 아니라 **pose가 전부 0인 메시지**가 온다. 이 둘은 같은 토픽으로
+오지만 뜻이 정반대다.
+
+| 상황 | 신호 | 처리 |
+|---|---|---|
+| **딸꾹질** (프레임 1~2개 실패 후 같은 공간에서 복구) | pose가 전부 0 | 그 표본만 버린다. 진행 중이던 run은 **유지**한다 |
+| **재시작** (좌표계가 새로 시작됨) | covariance ≥ 9999 | 이력과 run을 모두 버린다 |
+
+covariance 9999는 RTAB-Map이 `Increment map id!`를 찍을 때 쓰는 바로 그 신호다.
+같은 기준을 쓰므로 마커 로그와 지도가 "한 odometry 공간이 어디서 끝나는지"에 대해
+같은 판단을 한다.
+
+이 구분이 없으면 실전에서 마커가 확정되지 않는다. 실측 로그(`cshcool_aurco_test05`,
+23초) 기준으로 딸꾹질은 3회, 진짜 재시작은 1회였다. 딸꾹질마다 run을 버리면 3초를
+채울 기회가 사라진다.
 
 ## 3. 3초 연속 검출 확정
 
@@ -113,8 +124,9 @@ ros2 launch uav_slam slam_bringup.launch.py aruco:=false      # 끄기
 |---|---:|---|
 | `odom_topic` | `/vo/odom` | 마커를 얹을 odometry. RTAB-Map이 쓰는 것과 같아야 한다 |
 | `odom_source` | `topic` | `tf`로 바꾸면 예전의 TF 조회 방식. 위 경고 참고 |
-| `max_odom_gap_seconds` | `0.2` | 이보다 넓은 odometry 공백은 보간하지 않고 sighting을 버린다 |
+| `max_odom_gap_seconds` | `0.3` | 이보다 넓은 odometry 공백은 보간하지 않고 sighting을 버린다. odometry가 ~11 Hz이므로 프레임 2개 누락(~0.27 s)까지는 넘겨야 한다 |
 | `tf_cross_check_m` | `0.05` | TF와 토픽이 이만큼 어긋나면 오류 로그. 0이면 끔 |
+| `cross_check_settle_seconds` | `1.0` | 재시작 직후 이 시간 동안은 TF/토픽 불일치를 보고하지 않는다 (양쪽이 따라잡는 중) |
 | `max_position_spread_m` | `0.20` | 표본이 이보다 흩어진 확정은 기록하지 않는다. 0이면 끔 |
 
 `max_position_spread_m`은 "오래 보였다"와 "잘 쟀다"를 구분한다. 3초를 채워도
@@ -279,7 +291,8 @@ class MarkerDetector:
 | PnP 거리와 depth 거리가 크게 다름 | `marker_length` 실측값, depth registration |
 | 확정이 안 됨 | HUD의 `hold x/3.0s`. 공백이 `max_gap_seconds`를 넘는지 |
 | `No odom pose from the ...` 경고 | visual odometry가 살아 있는지. VO가 죽으면 마커를 배치할 수 없다 |
-| HUD `[odom LOST -> cannot place]` | VO가 tracking을 잃음. 회복될 때까지 확정 불가, 진행 중이던 run은 버려진다 |
+| HUD `[odom lost -> cannot place]` | VO가 이 프레임을 못 풀었다. 그 구간의 sighting만 버려진다 |
+| HUD `[odom restarts xN]` | odometry 공간이 N번 새로 시작됐다. 그 전 측정은 넘어오지 않는다 |
 | HUD `[waiting odom -> cannot place]` | `odom_topic`이 실제 발행 토픽과 다른지 확인 |
 | HUD `[too scattered xN]` | 확정은 됐지만 산포가 커서 거부됨. `max_position_spread_m` 참고 |
 | `TF disagrees with the odometry topic` 오류 | `base_link` transform을 발행하는 다른 노드. `ros2 node list`로 UGV 잔여 노드 확인 |
