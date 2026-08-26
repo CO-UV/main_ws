@@ -4,7 +4,8 @@ Run the ArUco detector against the main-PC color stream.
     ros2 launch uav_aruco aruco_detector.launch.py marker_length:=0.15
     ros2 launch uav_aruco aruco_detector.launch.py allowed_ids:="1,2"
 
-A marker counts as found only after hold_seconds of continuous detection.
+By default a marker is recorded the moment it is read; raise hold_seconds
+and min_samples to require it to stay in view first.
 Confirmed markers append to marker_log_path in the odometry frame, which is
 what the map post-processing needs; leave it empty to detect without saving.
 
@@ -113,8 +114,9 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "hold_seconds",
-            default_value="3.0",
-            description="Continuous detection required before a marker counts.",
+            default_value="0.0",
+            description="Continuous detection required before a marker counts. "
+            "0 with min_samples=1 records it on the first read.",
         ),
         DeclareLaunchArgument(
             "max_gap_seconds",
@@ -123,8 +125,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "min_samples",
-            default_value="15",
-            description="Minimum frames in a run, so two stray sightings "
+            default_value="1",
+            description="Minimum frames in a run. Above 1, two stray sightings "
             "straddling the window cannot confirm a marker.",
         ),
         DeclareLaunchArgument("tf_timeout_seconds", default_value="1.0"),

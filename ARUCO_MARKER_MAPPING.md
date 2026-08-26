@@ -76,10 +76,21 @@ covariance 9999는 RTAB-Map이 `Increment map id!`를 찍을 때 쓰는 바로 �
 23초) 기준으로 딸꾹질은 3회, 진짜 재시작은 1회였다. 딸꾹질마다 run을 버리면 3초를
 채울 기회가 사라진다.
 
-## 3. 3초 연속 검출 확정
+## 3. 확정 기준
 
-한 프레임의 탐지는 신뢰하지 않는다. `hold_seconds`(기본 3.0초) 동안 **연속으로**
-보여야 최종 검출로 인정한다.
+기본값은 **인식 즉시 기록**이다(`hold_seconds=0`, `min_samples=1`).
+
+원래는 3초 연속 검출을 요구했다. 그런데 실측에서 이 카메라는 마커를 1초도
+연속으로 잡지 못한다 — 2026-08-26 비행 로그 기준 hold가 최대 0.8초까지밖에
+가지 않았고, 하루 종일 확정된 마커가 하나도 없었다. 기준을 못 맞추는 게 아니라
+기준이 비행 방식과 안 맞았다.
+
+**대가**: 오독 한 번이 그대로 기록된다. 실제로 미션 마커가 아닌 `id 17`이
+읽힌 적이 있다. GUI의 **'지정 ID만'을 켜서** `allowed_ids`를 실제 마커로
+제한해두는 것을 권장한다.
+
+연속 검출을 다시 요구하려면 `hold_seconds`와 `min_samples`를 올리면 된다.
+그 경우 `hold_seconds` 동안 **연속으로** 보여야 인정한다.
 
 - 시간 기준은 이미지 `header.stamp`(UAV 촬영 시각)다. 메인 PC 벽시계가 아니므로
   "3초 분량의 영상에서 보였다"를 보장한다.
@@ -115,7 +126,7 @@ ros2 launch uav_slam slam_bringup.launch.py aruco:=false      # 끄기
 | `marker_roles` | `1:ugv,2:survivor` | ID:역할 쌍 |
 | `marker_length` | `0.181` | 마커 **바깥 검은 테두리** 한 변 길이(m) |
 | `allowed_ids` | `-1` | ID 화이트리스트, -1은 전부 |
-| `marker_hold_seconds` | `3.0` | 확정에 필요한 연속 검출 시간 |
+| `marker_hold_seconds` | `0.0` | 확정에 필요한 연속 검출 시간. 0이면 즉시 기록 |
 | `marker_log_path` | (자동) | 비우면 `database_path` 옆에 `aruco_markers.jsonl` |
 
 `aruco_detector.launch.py`를 직접 띄울 때 쓸 수 있는 anchor 관련 인자:

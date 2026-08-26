@@ -161,7 +161,7 @@ def test_orientation_average_survives_sign_flips():
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"hold_seconds": 0.0},
+        {"hold_seconds": -1.0},
         {"max_gap_seconds": -1.0},
         {"min_samples": 0},
     ],
@@ -209,3 +209,37 @@ def test_dropping_one_marker_lets_it_be_measured_again():
 
 def test_dropping_an_unknown_marker_reports_nothing_was_dropped():
     assert ConfirmationTracker().drop(7) is False
+
+
+def test_a_marker_is_recorded_on_the_first_read_when_no_hold_is_asked_for():
+    """The default. On this camera a marker is rarely in frame for a second,
+    so requiring a hold recorded nothing at all across a day of flights."""
+    tracker = ConfirmationTracker(hold_seconds=0.0, min_samples=1)
+    result = tracker.add(
+        Sighting(1, 100.0, np.array([1.0, 2.0, 3.0]), np.array([0.0, 0.0, 0.0, 1.0]))
+    )
+    assert result is not None
+    assert result.marker_id == 1
+    assert result.sample_count == 1
+    assert result.held_seconds == 0.0
+    assert result.position_m == pytest.approx([1.0, 2.0, 3.0])
+    assert result.position_spread_m == 0.0
+
+
+def test_recording_immediately_still_reports_only_once_per_run():
+    """Otherwise every frame of a marker in view rewrites the log."""
+    tracker = ConfirmationTracker(hold_seconds=0.0, min_samples=1)
+    identity = np.array([0.0, 0.0, 0.0, 1.0])
+    results = [
+        tracker.add(Sighting(1, 100.0 + i * 0.07, np.zeros(3), identity))
+        for i in range(10)
+    ]
+    assert sum(1 for r in results if r is not None) == 1
+
+
+def test_the_marker_is_recorded_again_after_it_leaves_and_returns():
+    tracker = ConfirmationTracker(hold_seconds=0.0, max_gap_seconds=0.5, min_samples=1)
+    identity = np.array([0.0, 0.0, 0.0, 1.0])
+    assert tracker.add(Sighting(1, 100.0, np.zeros(3), identity)) is not None
+    assert tracker.add(Sighting(1, 100.1, np.zeros(3), identity)) is None
+    assert tracker.add(Sighting(1, 102.0, np.zeros(3), identity)) is not None

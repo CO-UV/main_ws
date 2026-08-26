@@ -1,10 +1,16 @@
 """Turn a stream of per-frame sightings into confirmed marker detections.
 
-A single frame is never trusted: a marker counts as found only after it has
-been seen continuously for `hold_seconds`. "Continuously" tolerates the frame
-drops this Wi-Fi link produces -- a gap longer than `max_gap_seconds` breaks
-the run and restarts the clock -- while `min_samples` rejects a run that only
-survived because two stray sightings happened to straddle the window.
+`hold_seconds` is how long a marker must stay in view before it counts.
+"Continuously" tolerates the frame drops this Wi-Fi link produces -- a gap
+longer than `max_gap_seconds` breaks the run and restarts the clock -- while
+`min_samples` rejects a run that only survived because two stray sightings
+happened to straddle the window.
+
+hold_seconds=0 with min_samples=1 records the first sighting outright. That
+is the default: on this camera a marker is rarely in frame for as much as a
+second, so waiting for a hold recorded nothing at all. It also means a single
+misread lands in the log, so restrict `allowed_ids` to the markers actually
+flown.
 
 All timestamps are image `header.stamp` seconds, never wall clock, so a
 confirmation means "the marker was visible for 3 s of captured video" rather
@@ -107,8 +113,8 @@ class ConfirmationTracker:
         max_gap_seconds: float = 0.5,
         min_samples: int = 15,
     ) -> None:
-        if hold_seconds <= 0.0:
-            raise ValueError("hold_seconds must be positive")
+        if hold_seconds < 0.0:
+            raise ValueError("hold_seconds cannot be negative")
         if max_gap_seconds <= 0.0:
             raise ValueError("max_gap_seconds must be positive")
         if min_samples < 1:

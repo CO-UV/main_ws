@@ -159,8 +159,9 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument(
                 "marker_hold_seconds",
-                default_value="3.0",
-                description="Continuous detection required to confirm a marker.",
+                default_value="0.0",
+                description="Continuous detection required to confirm a marker; "
+                "0 records it on the first read.",
             ),
             _include(
                 "uav_camera_receiver",

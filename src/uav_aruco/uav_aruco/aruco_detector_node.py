@@ -188,10 +188,11 @@ class ArucoDetectorNode(Node):
         # log. 0 disables the check.
         self.declare_parameter("max_position_spread_m", 0.20)
 
-        # Confirmation policy.
-        self.declare_parameter("hold_seconds", 3.0)
+        # Confirmation policy. Zero hold with one sample records a marker the
+        # moment it is read. Raise both to require it to stay in view first.
+        self.declare_parameter("hold_seconds", 0.0)
         self.declare_parameter("max_gap_seconds", 0.5)
-        self.declare_parameter("min_samples", 15)
+        self.declare_parameter("min_samples", 1)
         self.declare_parameter("tf_timeout_seconds", 1.0)
 
         # Where confirmed markers are appended. Empty disables persistence.
@@ -313,12 +314,20 @@ class ArucoDetectorNode(Node):
             f"marker_length={self.marker_length:.3f}m allowed_ids={allow} "
             f"roles={self.roles} use_depth={self.use_depth}"
         )
-        self.get_logger().info(
-            f"Confirming after {self.tracker.hold_seconds:.1f}s continuous "
-            f"detection (max gap {self.tracker.max_gap_seconds:.2f}s, at least "
-            f"{self.tracker.min_samples} samples); storing poses in "
-            f"'{self.reference_frame}'"
-        )
+        if self.tracker.hold_seconds <= 0.0 and self.tracker.min_samples <= 1:
+            self.get_logger().info(
+                f"Recording a marker as soon as it is read -- no hold. A "
+                f"single misread will be recorded too; set allowed_ids to the "
+                f"markers actually flown. Storing poses in "
+                f"'{self.reference_frame}'"
+            )
+        else:
+            self.get_logger().info(
+                f"Confirming after {self.tracker.hold_seconds:.1f}s continuous "
+                f"detection (max gap {self.tracker.max_gap_seconds:.2f}s, at "
+                f"least {self.tracker.min_samples} samples); storing poses in "
+                f"'{self.reference_frame}'"
+            )
         if self.odom_from_topic:
             self.get_logger().info(
                 f"Anchoring markers on {self.get_parameter('odom_topic').value} "
@@ -887,11 +896,14 @@ class ArucoDetectorNode(Node):
             parts.append(f"marker in {seen} ({detail})")
         else:
             parts.append("no marker in any frame")
-        if rejected:
-            # Marker-shaped quads OpenCV could not read a code from. Reported
-            # as a count, not a diagnosis: on the runs measured so far most of
-            # these were small background shapes, not the marker.
-            note = f"{rejected} shapes rejected as unreadable"
+        if rejected and not seen:
+            # Marker-shaped quads OpenCV could not read a code from. Only worth
+            # saying when nothing was read at all, which is the case it
+            # distinguishes: something was there but would not decode, versus
+            # nothing marker-like in view. Alongside a successful read these
+            # are mostly the marker's own inner cells. Reported as a count, not
+            # a diagnosis.
+            note = f"{rejected} shapes seen but not readable as a marker"
             if clipped:
                 note += f" ({clipped} at the frame edge)"
             parts.append(note)

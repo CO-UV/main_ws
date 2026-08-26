@@ -49,7 +49,8 @@ def test_defaults_name_both_mission_roles(gui):
     assert values["aruco"] == "true"
     assert values["marker_roles"] == "1:ugv,2:survivor"
     assert values["marker_length"] == "0.181"
-    assert values["marker_hold_seconds"] == "3.0"
+    # No hold by default: record the marker as soon as it is read.
+    assert values["marker_hold_seconds"] == "0.0"
 
 
 def test_chosen_ids_reach_the_launch_arguments(gui):

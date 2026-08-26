@@ -479,13 +479,15 @@ class SlamExperimentWindow(QMainWindow):
         )
 
         self.marker_hold_spin = QDoubleSpinBox()
-        self.marker_hold_spin.setRange(0.5, 30.0)
+        self.marker_hold_spin.setRange(0.0, 30.0)
         self.marker_hold_spin.setDecimals(1)
         self.marker_hold_spin.setSingleStep(0.5)
         self.marker_hold_spin.setSuffix(" s")
-        self.marker_hold_spin.setValue(3.0)
+        self.marker_hold_spin.setValue(0.0)
         self.marker_hold_spin.setToolTip(
-            "이 시간만큼 연속으로 검출되어야 최종 검출로 인정합니다."
+            "이 시간만큼 연속으로 검출되어야 최종 검출로 인정합니다.\n"
+            "0이면 인식되는 즉시 기록합니다 (오독도 함께 기록되므로 "
+            "'지정 ID만'을 켜두는 것을 권장합니다)."
         )
 
         self.marker_restrict_check = QCheckBox("지정 ID만")
