@@ -290,3 +290,49 @@ IR 프로젝터가 꺼진 채로 초기화되면 무늬 없는 표면에서 스�
 - (`uav_ws` 저장소) `src/uav_camera_streamer/uav_camera_streamer/v4l2_depth_node.py` —
   `publish_raw=false`일 때 안 쓰는 raw `Image` 메시지를 만들지 않도록 수정
   (섹션 4 참고)
+
+## 등록된 depth의 60%가 구멍인 문제
+
+**증상**: VO가 `Not enough inliers 0/8 (matches=200+)`으로 자주 실패한다.
+매칭은 많은데 inlier가 0이다.
+
+**확인된 사실**: 기록된 DB 14개를 전부 열어 depth 이미지를 디코딩한 결과,
+유효 픽셀이 **모든 실행에서 36~40%로 고정**이었다. 바닥까지의 거리는
+0.55~1.94 m로 다양했는데도 값이 움직이지 않았다. 즉 **고도 때문이 아니다.**
+
+패턴은 특정 영역이 비는 게 아니라 규칙적인 점 격자다 (각 축 3픽셀 중 2개):
+
+```
+#.##.##.##.#.##.##.#.##.##.##.#.
+#.##.##.##.#.##.##.#.##.##.##.#.
+................................
+#.##.##.##.#.##.##.#.##.##.##.#.
+```
+
+**원인**: 컬러 카메라 초점거리(fx≈606)가 depth(fx≈390)의 약 1.55배다.
+`RegisterNode`가 depth 픽셀 하나를 컬러 격자의 점 하나로 재투영하면 이웃
+픽셀과 약 1.55 px 벌어지고, 결과의 1/1.55² ≈ 41%만 값을 갖는다.
+
+**대응**: `depth_registration.launch.py`의 `fill_upsampling_holes`(기본
+`true`). depth 픽셀을 점이 아니라 사각형으로 투영해 격자를 메운다.
+
+**끄려면**: `ros2 launch uav_slam slam_bringup.launch.py fill_upsampling_holes:=false`
+
+**다음 실행에서 확인하는 법**: 새 DB의 `Data.depth`는 RTAB-Map의 `DEPTHRVL`
+포맷이다. 디코딩해서 유효 픽셀 비율이 40%에서 올라갔는지 보면 된다.
+
+## depth를 못 받으면 SLAM이 시작되지 않는다
+
+맞다. `rgbd_odometry`는 RGB-D odometry라 depth 없이는 변환을 계산할 수
+없고, RTAB-Map은 `subscribe_depth: true` + odometry 토픽 구독이므로 odometry가
+없으면 다음을 찍고 프레임을 버린다:
+
+```
+RGB-D SLAM mode is enabled, memory is incremental but no odometry is
+provided. Image 0 is ignored!
+```
+
+D435의 실용 거리는 약 0.3~3 m다(최대 ~10 m까지 나오지만 급격히 나빠진다).
+기록된 실행들은 바닥에서 0.55~1.94 m라 이 범위 안이었고, 실제로 고도 때문에
+depth를 잃은 적은 없다. 다만 **3~4 m 이상으로 올라가면 바닥이 depth 범위를
+벗어나기 시작하므로 그때는 정말 이 문제가 된다.**
