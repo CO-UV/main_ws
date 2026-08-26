@@ -1,0 +1,265 @@
+"""Carry confirmed ArUco markers through the map's horizontal alignment.
+
+Horizontal alignment levels each map_id's cloud independently and joins the
+submaps at their boundary poses, so a marker must receive the transform of
+the submap it was seen in -- applying anything else, or applying nothing at
+all, leaves it floating next to a levelled map.
+
+The chain is:
+
+    marker (odom frame, stamp)
+      -> map_id, from the RTAB-Map Node whose stamp is closest
+      -> that submap's rotation/translation, from the alignment metadata
+      -> aligned position, identical to how the submap's points were moved
+
+A marker whose submap was excluded from alignment (RTAB-Map keeps single-node
+map IDs from odometry resets, which cannot produce a stable ground plane) has
+no transform. It is reported as unaligned rather than guessed at, because a
+marker placed in the wrong spot is worse than a marker that is missing.
+"""
+import json
+import os
+import sqlite3
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+
+ALGORITHM_VERSION = 1
+#: A marker stamp further than this from any node stamp is still resolved, but
+#: flagged: the submap it lands in is likely not the one it was seen in.
+STAMP_TOLERANCE_S = 1.0
+
+
+def _quaternion_from_matrix(matrix) -> List[float]:
+    m = np.asarray(matrix, dtype=np.float64).reshape(3, 3)
+    trace = float(np.trace(m))
+    if trace > 0.0:
+        s = np.sqrt(trace + 1.0) * 2.0
+        values = [
+            (m[2, 1] - m[1, 2]) / s,
+            (m[0, 2] - m[2, 0]) / s,
+            (m[1, 0] - m[0, 1]) / s,
+            0.25 * s,
+        ]
+    elif m[0, 0] >= m[1, 1] and m[0, 0] >= m[2, 2]:
+        s = np.sqrt(1.0 + m[0, 0] - m[1, 1] - m[2, 2]) * 2.0
+        values = [
+            0.25 * s,
+            (m[0, 1] + m[1, 0]) / s,
+            (m[0, 2] + m[2, 0]) / s,
+            (m[2, 1] - m[1, 2]) / s,
+        ]
+    elif m[1, 1] >= m[2, 2]:
+        s = np.sqrt(1.0 + m[1, 1] - m[0, 0] - m[2, 2]) * 2.0
+        values = [
+            (m[0, 1] + m[1, 0]) / s,
+            0.25 * s,
+            (m[1, 2] + m[2, 1]) / s,
+            (m[0, 2] - m[2, 0]) / s,
+        ]
+    else:
+        s = np.sqrt(1.0 + m[2, 2] - m[0, 0] - m[1, 1]) * 2.0
+        values = [
+            (m[0, 2] + m[2, 0]) / s,
+            (m[1, 2] + m[2, 1]) / s,
+            0.25 * s,
+            (m[1, 0] - m[0, 1]) / s,
+        ]
+    quaternion = np.array(values, dtype=np.float64)
+    return [float(value) for value in quaternion / np.linalg.norm(quaternion)]
+
+
+def _quaternion_multiply(left, right) -> List[float]:
+    x1, y1, z1, w1 = np.asarray(left, dtype=np.float64).reshape(4)
+    x2, y2, z2, w2 = np.asarray(right, dtype=np.float64).reshape(4)
+    product = np.array(
+        [
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        ]
+    )
+    return [float(value) for value in product / np.linalg.norm(product)]
+
+
+def node_stamps(database: Path) -> List[Tuple[float, int, int]]:
+    """Return (stamp, node_id, map_id) for every node, ordered by stamp."""
+    connection = sqlite3.connect(f"file:{Path(database)}?mode=ro", uri=True)
+    try:
+        rows = connection.execute(
+            "SELECT stamp, id, map_id FROM Node "
+            "WHERE stamp IS NOT NULL AND map_id >= 0 ORDER BY stamp"
+        ).fetchall()
+    finally:
+        connection.close()
+    return [(float(a), int(b), int(c)) for a, b, c in rows]
+
+
+def resolve_submap(stamp: float, nodes: Sequence[Tuple[float, int, int]]) -> Optional[Dict]:
+    """Find the map_id whose node is closest in time to a marker stamp."""
+    if not nodes:
+        return None
+    stamps = np.fromiter((item[0] for item in nodes), dtype=np.float64, count=len(nodes))
+    index = int(np.argmin(np.abs(stamps - stamp)))
+    node_stamp, node_id, map_id = nodes[index]
+    delta = abs(node_stamp - stamp)
+    return {
+        "map_id": map_id,
+        "nearest_node_id": node_id,
+        "nearest_node_stamp": node_stamp,
+        "stamp_delta_s": float(delta),
+        "within_tolerance": bool(delta <= STAMP_TOLERANCE_S),
+    }
+
+
+def submap_transforms(metadata: Dict) -> Dict[int, Dict]:
+    """Index the alignment metadata's per-map transforms by map_id."""
+    transforms = {}
+    for entry in metadata.get("maps", []):
+        transform = entry.get("transform")
+        if not transform:
+            continue
+        transforms[int(entry["map_id"])] = {
+            "rotation": np.asarray(transform["rotation"], dtype=np.float64).reshape(3, 3),
+            "translation_m": np.asarray(
+                transform["translation_m"], dtype=np.float64
+            ).reshape(3),
+        }
+    return transforms
+
+
+def align_markers(
+    records: Sequence[Dict], database: Path, metadata: Dict
+) -> Dict:
+    """Apply each marker's own submap transform. Never guesses a missing one."""
+    nodes = node_stamps(database)
+    transforms = submap_transforms(metadata)
+    excluded = {
+        int(item["map_id"]): item for item in metadata.get("excluded_maps", [])
+    }
+
+    aligned: List[Dict] = []
+    unaligned: List[Dict] = []
+    for record in records:
+        reference = record.get("reference_pose")
+        if not reference:
+            unaligned.append({**record, "reason": "record has no reference_pose"})
+            continue
+        # The marker's own window, not a single instant: use the middle of the
+        # run that confirmed it.
+        stamp = 0.5 * (
+            float(record.get("first_stamp", 0.0)) + float(record.get("last_stamp", 0.0))
+        )
+        submap = resolve_submap(stamp, nodes)
+        if submap is None:
+            unaligned.append({**record, "reason": "database has no timestamped nodes"})
+            continue
+
+        map_id = submap["map_id"]
+        transform = transforms.get(map_id)
+        if transform is None:
+            reason = (
+                f"map_id {map_id} was excluded from horizontal alignment "
+                f"({excluded.get(map_id, {}).get('node_count', '?')} nodes)"
+                if map_id in excluded
+                else f"map_id {map_id} has no alignment transform"
+            )
+            unaligned.append({**record, "submap": submap, "reason": reason})
+            continue
+
+        rotation = transform["rotation"]
+        position = rotation @ np.asarray(
+            reference["position_m"], dtype=np.float64
+        ).reshape(3) + transform["translation_m"]
+        orientation = _quaternion_multiply(
+            _quaternion_from_matrix(rotation), reference["orientation_xyzw"]
+        )
+        aligned.append(
+            {
+                "marker_id": record["marker_id"],
+                "role": record.get("role", "unknown"),
+                "detector": record.get("detector"),
+                "confirmed_at": record.get("confirmed_at"),
+                "held_seconds": record.get("held_seconds"),
+                "sample_count": record.get("sample_count"),
+                "position_spread_m": record.get("position_spread_m"),
+                "marker_length_m": record.get("marker_length_m"),
+                "submap": submap,
+                "source_frame": record.get("reference_frame"),
+                "source_position_m": reference["position_m"],
+                "aligned_position_m": [float(value) for value in position],
+                "aligned_orientation_xyzw": orientation,
+            }
+        )
+
+    return {
+        "format": "ArUco markers carried through per-submap horizontal alignment",
+        "algorithm_version": ALGORITHM_VERSION,
+        "transform_formula": "aligned_xyz = rotation @ reference_xyz + translation_m",
+        "database": str(Path(database).resolve()),
+        "marker_count": len(aligned),
+        "markers": aligned,
+        "unaligned": unaligned,
+    }
+
+
+def marker_log_candidates(database: Path) -> List[Path]:
+    """Where a run's marker log may sit, newest naming convention first."""
+    parent = Path(database).resolve().parent
+    return [parent / "aruco_markers.jsonl", parent / "markers.jsonl"]
+
+
+def find_marker_log(database: Path) -> Optional[Path]:
+    for candidate in marker_log_candidates(database):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def build_marker_overlay(
+    database: Path, metadata: Dict, output_dir: Path
+) -> Optional[Tuple[Path, Dict]]:
+    """Write the aligned marker file next to the aligned cloud.
+
+    Returns None when the run recorded no markers, which is normal for a SLAM
+    session flown without any.
+    """
+    # Imported here so the GUI package does not hard-depend on uav_aruco just
+    # to open a map folder that has no markers.
+    from uav_aruco.marker_log import latest_per_marker, read_records
+
+    log_path = find_marker_log(database)
+    if log_path is None:
+        return None
+    records = latest_per_marker(read_records(log_path))
+    if not records:
+        return None
+
+    result = align_markers(records, database, metadata)
+    result["marker_log"] = str(log_path)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_path = output_dir / "aligned_markers.json"
+    temporary = output_dir / f".{output_path.name}.tmp"
+    temporary.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, output_path)
+
+    print(
+        f"Aligned {result['marker_count']} marker(s) onto the levelled map"
+        + (
+            f"; {len(result['unaligned'])} could not be placed"
+            if result["unaligned"]
+            else ""
+        ),
+        flush=True,
+    )
+    for item in result["unaligned"]:
+        print(
+            f"  marker {item.get('marker_id')} [{item.get('role')}] unplaced: "
+            f"{item.get('reason')}",
+            flush=True,
+        )
+    return output_path, result

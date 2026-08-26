@@ -34,6 +34,11 @@ Main PC
   RTAB-Map
     ├─ /map, /rtabmap/cloud_map
     └─ map → odom TF
+                    │
+  aruco_detector (TF를 발행하지 않는 독립 소비자)
+    ├─ /main/aruco/debug_image, /main/aruco/poses
+    ├─ /main/aruco/markers
+    └─ aruco_markers.jsonl (odom 프레임, 3초 연속 검출 확정)
 ```
 
 TF 소유권은 다음과 같이 하나씩만 갖는다.
@@ -123,6 +128,10 @@ ros2 launch uav_slam slam_bringup.launch.py decompress:=false
 | `odom_reset_countdown` | `10` | 연속 VO 실패 후 reset 기준 |
 | `database_path` | `~/.ros/rtabmap.db` | 저장할 RTAB-Map DB 경로 |
 | `delete_db_on_start` | `true` | 시작할 때 선택한 DB 초기화 |
+| `aruco` | `true` | ArUco 마커 검출 함께 실행 |
+| `marker_roles` | `1:ugv,2:survivor` | 마커 ID와 역할. 실제 인쇄 ID로 바꿀 것 |
+| `marker_length` | `0.181` | 마커 바깥 검은 테두리 한 변 길이(m) |
+| `marker_hold_seconds` | `3.0` | 마커 확정에 필요한 연속 검출 시간 |
 | `model` | camera-only xacro | 정적 카메라 TF 모델 |
 
 기존 `slam_camera_only.launch.py`는 호환 별칭으로만 남아 있다. 새 명령과 자동화에는
@@ -188,6 +197,9 @@ roll/pitch 보정이 필요하며, 현재 파이프라인에는 이 보정 노�
 | 등록 Depth가 컬러와 어긋남 | CameraInfo와 color-depth extrinsic |
 | 지도가 기울거나 휘어짐 | 장착 TF, 시작 자세, VO roll/pitch drift |
 | 처리 지연이 계속 증가 | Wi-Fi/DDS backlog, 큐 크기, Depth 처리율 |
+
+ArUco 마커를 맵에 기록하는 방식과 후처리 정합은
+[`ARUCO_MARKER_MAPPING.md`](ARUCO_MARKER_MAPPING.md)에 따로 정리돼 있다.
 
 중복 publisher와 TF timestamp 문제의 실제 진단 기록은
 [`0708_camera_only_tf_stamp_issue.md`](0708_camera_only_tf_stamp_issue.md)를 참고한다.

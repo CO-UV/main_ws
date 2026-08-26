@@ -27,6 +27,7 @@
 
   <!-- Part 1 image decompression (optional include in bringup) -->
   <exec_depend>uav_camera_receiver</exec_depend>
+  <exec_depend>uav_aruco</exec_depend>
 
   <!-- Tooling / visualization -->
   <exec_depend>tf2_ros</exec_depend>

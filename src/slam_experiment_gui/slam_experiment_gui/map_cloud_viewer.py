@@ -22,9 +22,11 @@ from std_msgs.msg import Header
 
 from .elevation_map import build_2p5d_map, build_nav2_map, output_directory_name
 from .horizontal_alignment import build_horizontal_cloud
+from .marker_map import build_marker_overlay
 
 
 RVIZ_CLOUD_TOPIC = "/rtabmap_db/cloud_all"
+RVIZ_MARKER_TOPIC = "/rtabmap_db/markers"
 NAV2_SESSION_LOCK = Path(
     f"/tmp/slam_experiment_gui_nav2_{os.getuid()}.lock"
 )
@@ -191,8 +193,13 @@ def viewer_topic(database: Path, process_id: Optional[int] = None) -> str:
     return f"/rtabmap_db/session_{slug}_{digest}_{pid}/cloud_all"
 
 
+def marker_topic(cloud_topic: str) -> str:
+    """Return the marker topic that pairs with one viewer's cloud topic."""
+    return cloud_topic.rsplit("/", 1)[0] + "/markers"
+
+
 def rviz_command(rviz_config: Path, topic: str) -> List[str]:
-    """Start RViz with its configured cloud topic remapped to this viewer."""
+    """Start RViz with its cloud and marker topics remapped to this viewer."""
     return [
         "rviz2",
         "-d",
@@ -200,6 +207,8 @@ def rviz_command(rviz_config: Path, topic: str) -> List[str]:
         "--ros-args",
         "-r",
         f"{RVIZ_CLOUD_TOPIC}:={topic}",
+        "-r",
+        f"{RVIZ_MARKER_TOPIC}:={marker_topic(topic)}",
     ]
 
 
@@ -273,8 +282,66 @@ def load_ply(path: Path):
     return vertex_count, bytes(output)
 
 
+def marker_array_message(markers: Sequence[dict], frame_id: str = "map"):
+    """Build the RViz overlay for markers already carried onto the map."""
+    from visualization_msgs.msg import Marker, MarkerArray
+
+    role_colors = {
+        "ugv": (0.20, 0.60, 1.00),
+        "survivor": (1.00, 0.25, 0.25),
+    }
+    array = MarkerArray()
+    for index, marker in enumerate(markers):
+        red, green, blue = role_colors.get(marker.get("role"), (0.85, 0.85, 0.20))
+        size = float(marker.get("marker_length_m") or 0.18)
+        position = marker["aligned_position_m"]
+        orientation = marker["aligned_orientation_xyzw"]
+
+        body = Marker()
+        body.header = Header(frame_id=frame_id)
+        body.ns = "aruco_markers"
+        body.id = index * 2
+        body.type = Marker.CUBE
+        body.action = Marker.ADD
+        body.pose.position.x, body.pose.position.y, body.pose.position.z = position
+        (
+            body.pose.orientation.x,
+            body.pose.orientation.y,
+            body.pose.orientation.z,
+            body.pose.orientation.w,
+        ) = orientation
+        body.scale.x = size
+        body.scale.y = size
+        body.scale.z = 0.02
+        body.color.r, body.color.g, body.color.b, body.color.a = red, green, blue, 0.9
+
+        label = Marker()
+        label.header = Header(frame_id=frame_id)
+        label.ns = "aruco_markers"
+        label.id = index * 2 + 1
+        label.type = Marker.TEXT_VIEW_FACING
+        label.action = Marker.ADD
+        label.pose.position.x = position[0]
+        label.pose.position.y = position[1]
+        label.pose.position.z = position[2] + 0.30
+        label.pose.orientation.w = 1.0
+        label.scale.z = 0.25
+        label.color.r, label.color.g, label.color.b, label.color.a = red, green, blue, 1.0
+        label.text = f"{marker.get('role', 'marker')} #{marker['marker_id']}"
+
+        array.markers.append(body)
+        array.markers.append(label)
+    return array
+
+
 class CloudPublisher(Node):
-    def __init__(self, ply_path: Path, topic: str, label: str = "all map IDs") -> None:
+    def __init__(
+        self,
+        ply_path: Path,
+        topic: str,
+        label: str = "all map IDs",
+        markers: Optional[Sequence[dict]] = None,
+    ) -> None:
         super().__init__(f"slam_experiment_db_cloud_{os.getpid()}")
         count, data = load_ply(ply_path)
         self.publisher = self.create_publisher(PointCloud2, topic, 1)
@@ -294,14 +361,33 @@ class CloudPublisher(Node):
             data=data,
             is_dense=False,
         )
+        self.marker_publisher = None
+        self.marker_message = None
+        if markers:
+            from visualization_msgs.msg import MarkerArray
+
+            self.marker_publisher = self.create_publisher(
+                MarkerArray, marker_topic(topic), 1
+            )
+            self.marker_message = marker_array_message(markers)
         self.create_timer(1.0, self.publish_cloud)
         self.get_logger().info(
             f"Publishing {count} points from {label} on {topic}"
+            + (
+                f" with {len(markers)} ArUco marker(s) on {marker_topic(topic)}"
+                if markers
+                else ""
+            )
         )
 
     def publish_cloud(self) -> None:
-        self.message.header.stamp = self.get_clock().now().to_msg()
+        stamp = self.get_clock().now().to_msg()
+        self.message.header.stamp = stamp
         self.publisher.publish(self.message)
+        if self.marker_publisher is not None:
+            for marker in self.marker_message.markers:
+                marker.header.stamp = stamp
+            self.marker_publisher.publish(self.marker_message)
 
 
 def parse_arguments(argv: Optional[Sequence[str]] = None):
@@ -356,15 +442,22 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         )
 
     topic = args.topic or viewer_topic(database)
+    markers = None
     if horizontal_requested:
-        ply_path, _ = build_horizontal_cloud(
+        horizontal_dir = database.parent / "horizontal_aligned_auto"
+        ply_path, alignment_metadata = build_horizontal_cloud(
             database,
-            database.parent / "horizontal_aligned_auto",
+            horizontal_dir,
             decimation=args.decimation,
             voxel=args.voxel,
             max_range=args.max_range,
             regenerate=args.regenerate,
         )
+        # Markers must ride the same per-submap transform as the points they
+        # were seen against, so this can only run once alignment is done.
+        overlay = build_marker_overlay(database, alignment_metadata, horizontal_dir)
+        if overlay is not None:
+            markers = overlay[1]["markers"]
         map_yaml = None
         if map_2p5d_requested:
             output_dir = (
@@ -426,7 +519,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         label = "the horizontal 2.5D surface"
     else:
         label = "all map IDs"
-    node = CloudPublisher(ply_path, topic, label=label)
+    node = CloudPublisher(ply_path, topic, label=label, markers=markers)
     viewer_process = None
     nav2_lease = None
 

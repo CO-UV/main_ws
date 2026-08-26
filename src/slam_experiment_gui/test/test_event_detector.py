@@ -63,3 +63,34 @@ def test_info_map_id_is_authoritative_without_false_initial_reset():
     assert changed is not None
     assert changed.kind == "odom_reset"
     assert detector.node_maps == {41: 3, 42: 4}
+
+
+def test_confirmed_aruco_marker_becomes_an_event():
+    detector = EventDetector()
+    line = (
+        "[INFO] [aruco_detector_node]: CONFIRMED marker 2 [survivor] after "
+        "3.1s / 46 frames: odom xyz (+1.20, -0.30, +0.90) m, spread 0.012 m"
+    )
+    events = detector.parse(line)
+    assert len(events) == 1
+    assert events[0].kind == "aruco_confirmed_2"
+    assert events[0].severity == "success"
+    assert "survivor #2" in events[0].title
+    assert "46프레임" in events[0].detail
+
+
+def test_a_marker_still_being_held_is_not_an_event():
+    detector = EventDetector()
+    assert detector.parse("hold 1.8/3.0s (27 frames)") == []
+
+
+def test_each_marker_confirms_independently():
+    detector = EventDetector()
+    first = detector.parse(
+        "CONFIRMED marker 1 [ugv] after 3.0s / 45 frames: odom xyz (0,0,0) m"
+    )
+    second = detector.parse(
+        "CONFIRMED marker 2 [survivor] after 3.0s / 45 frames: odom xyz (0,0,0) m"
+    )
+    assert len(first) == 1 and len(second) == 1
+    assert first[0].kind != second[0].kind

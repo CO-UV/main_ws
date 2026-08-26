@@ -2,7 +2,11 @@
 Run the ArUco detector against the main-PC color stream.
 
     ros2 launch uav_aruco aruco_detector.launch.py marker_length:=0.15
-    ros2 launch uav_aruco aruco_detector.launch.py allowed_ids:="[1]"
+    ros2 launch uav_aruco aruco_detector.launch.py allowed_ids:="1,2"
+
+A marker counts as found only after hold_seconds of continuous detection.
+Confirmed markers append to marker_log_path in the odometry frame, which is
+what the map post-processing needs; leave it empty to detect without saving.
 
 View the annotated result:
     ros2 run rqt_image_view rqt_image_view /main/aruco/debug_image
@@ -14,13 +18,31 @@ from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 
+def _float(name):
+    return ParameterValue(LaunchConfiguration(name), value_type=float)
+
+
+def _int(name):
+    return ParameterValue(LaunchConfiguration(name), value_type=int)
+
+
+def _bool(name):
+    return ParameterValue(LaunchConfiguration(name), value_type=bool)
+
+
+def _str(name):
+    return ParameterValue(LaunchConfiguration(name), value_type=str)
+
+
 def generate_launch_description():
     args = [
         DeclareLaunchArgument(
             "image_topic", default_value="/main/uav/camera/color/image_raw"
         ),
         DeclareLaunchArgument(
-            "camera_info_topic", default_value="/uav/camera/color/camera_info"
+            "camera_info_topic",
+            default_value="/main/uav/camera/color/camera_info",
+            description="Locally republished CameraInfo, stamped to the images.",
         ),
         DeclareLaunchArgument(
             "depth_topic",
@@ -38,8 +60,42 @@ def generate_launch_description():
             default_value="-1",
             description="Marker ID whitelist, comma-separated; -1 keeps all (e.g. 1 or 1,2).",
         ),
+        DeclareLaunchArgument(
+            "marker_roles",
+            default_value="1:ugv,2:survivor",
+            description="ID:role pairs; set these to the printed marker IDs.",
+        ),
         DeclareLaunchArgument("near_m", default_value="1.0"),
         DeclareLaunchArgument("far_m", default_value="3.0"),
+        DeclareLaunchArgument(
+            "reference_frame",
+            default_value="odom",
+            description="Frame confirmed markers are stored in. Must match the "
+            "frame RTAB-Map's exported node poses use.",
+        ),
+        DeclareLaunchArgument("map_frame", default_value="map"),
+        DeclareLaunchArgument(
+            "hold_seconds",
+            default_value="3.0",
+            description="Continuous detection required before a marker counts.",
+        ),
+        DeclareLaunchArgument(
+            "max_gap_seconds",
+            default_value="0.5",
+            description="Detection gap that breaks the run and restarts the clock.",
+        ),
+        DeclareLaunchArgument(
+            "min_samples",
+            default_value="15",
+            description="Minimum frames in a run, so two stray sightings "
+            "straddling the window cannot confirm a marker.",
+        ),
+        DeclareLaunchArgument("tf_timeout_seconds", default_value="1.0"),
+        DeclareLaunchArgument(
+            "marker_log_path",
+            default_value="",
+            description="JSONL file confirmed markers append to; empty disables saving.",
+        ),
     ]
 
     node = Node(
@@ -52,22 +108,20 @@ def generate_launch_description():
                 "image_topic": LaunchConfiguration("image_topic"),
                 "camera_info_topic": LaunchConfiguration("camera_info_topic"),
                 "depth_topic": LaunchConfiguration("depth_topic"),
-                "use_depth": ParameterValue(
-                    LaunchConfiguration("use_depth"), value_type=bool
-                ),
+                "use_depth": _bool("use_depth"),
                 "dictionary": LaunchConfiguration("dictionary"),
-                "marker_length": ParameterValue(
-                    LaunchConfiguration("marker_length"), value_type=float
-                ),
-                "allowed_ids": ParameterValue(
-                    LaunchConfiguration("allowed_ids"), value_type=str
-                ),
-                "near_m": ParameterValue(
-                    LaunchConfiguration("near_m"), value_type=float
-                ),
-                "far_m": ParameterValue(
-                    LaunchConfiguration("far_m"), value_type=float
-                ),
+                "marker_length": _float("marker_length"),
+                "allowed_ids": _str("allowed_ids"),
+                "marker_roles": _str("marker_roles"),
+                "near_m": _float("near_m"),
+                "far_m": _float("far_m"),
+                "reference_frame": LaunchConfiguration("reference_frame"),
+                "map_frame": LaunchConfiguration("map_frame"),
+                "hold_seconds": _float("hold_seconds"),
+                "max_gap_seconds": _float("max_gap_seconds"),
+                "min_samples": _int("min_samples"),
+                "tf_timeout_seconds": _float("tf_timeout_seconds"),
+                "marker_log_path": _str("marker_log_path"),
             }
         ],
     )

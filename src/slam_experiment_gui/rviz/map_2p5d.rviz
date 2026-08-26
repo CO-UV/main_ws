@@ -23,6 +23,18 @@ Visualization Manager:
         Value: /rtabmap_db/cloud_all
       Use Fixed Frame: true
       Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Confirmed ArUco Markers
+      Namespaces:
+        {}
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /rtabmap_db/markers
+      Value: true
   Enabled: true
   Global Options:
     Background Color: 35; 35; 35

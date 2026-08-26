@@ -1,19 +1,27 @@
 """Main camera-only RGB-D SLAM bringup.
 
 Pipeline: decompress -> static camera TF -> depth registration -> timestamp
-monitor -> visual odometry -> RTAB-Map -> optional RViz.
+monitor -> visual odometry -> RTAB-Map -> ArUco detection -> optional RViz.
 
 Visual odometry publishes /vo/odom and owns odom -> base_link. RTAB-Map
 consumes /vo/odom and owns map -> odom. No IMU or EKF is used.
 
+ArUco detection runs as an independent consumer of the color stream and the
+TF tree; it publishes no transforms, so it cannot perturb odometry or mapping.
+Confirmed markers are appended next to the RTAB-Map database.
+
     ros2 launch uav_slam slam_bringup.launch.py
     ros2 launch uav_slam slam_bringup.launch.py decompress:=false
+    ros2 launch uav_slam slam_bringup.launch.py aruco:=false
 """
+from pathlib import Path
+
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
     GroupAction,
     IncludeLaunchDescription,
+    OpaqueFunction,
 )
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
@@ -33,6 +41,37 @@ def _include(pkg, launch_file, condition=None, launch_arguments=None):
     # depth_registration's raw depth_topic must not override the registered
     # depth_topic consumed by visual odometry and RTAB-Map.
     return GroupAction([include], condition=condition)
+
+
+def _aruco_group(context, *args, **kwargs):
+    """Include ArUco detection, defaulting its log next to the database.
+
+    Keeping the marker log beside rtabmap.db is what lets the post-processing
+    step find the two together: markers are placed on the finished map using
+    that database's own per-submap alignment transforms.
+    """
+    configured = LaunchConfiguration("marker_log_path").perform(context).strip()
+    if configured:
+        log_path = str(Path(configured).expanduser())
+    else:
+        database = Path(
+            LaunchConfiguration("database_path").perform(context)
+        ).expanduser()
+        log_path = str(database.parent / "aruco_markers.jsonl")
+    return [
+        _include(
+            "uav_aruco",
+            "aruco_detector.launch.py",
+            launch_arguments={
+                "marker_log_path": log_path,
+                "marker_length": LaunchConfiguration("marker_length"),
+                "allowed_ids": LaunchConfiguration("allowed_ids"),
+                "marker_roles": LaunchConfiguration("marker_roles"),
+                "hold_seconds": LaunchConfiguration("marker_hold_seconds"),
+                "depth_topic": LaunchConfiguration("slam_depth_topic"),
+            },
+        )
+    ]
 
 
 def generate_launch_description():
@@ -91,6 +130,37 @@ def generate_launch_description():
                 "delete_db_on_start",
                 default_value="true",
                 description="Delete the selected database before mapping.",
+            ),
+            DeclareLaunchArgument(
+                "aruco",
+                default_value="true",
+                description="Detect and record ArUco markers during mapping.",
+            ),
+            DeclareLaunchArgument(
+                "marker_log_path",
+                default_value="",
+                description="Confirmed-marker JSONL path; empty places it "
+                "beside database_path as aruco_markers.jsonl.",
+            ),
+            DeclareLaunchArgument(
+                "marker_length",
+                default_value="0.181",
+                description="OUTER black-border side length in metres.",
+            ),
+            DeclareLaunchArgument(
+                "allowed_ids",
+                default_value="-1",
+                description="Marker ID whitelist; -1 keeps all.",
+            ),
+            DeclareLaunchArgument(
+                "marker_roles",
+                default_value="1:ugv,2:survivor",
+                description="ID:role pairs for the UGV and survivor markers.",
+            ),
+            DeclareLaunchArgument(
+                "marker_hold_seconds",
+                default_value="3.0",
+                description="Continuous detection required to confirm a marker.",
             ),
             _include(
                 "uav_camera_receiver",
@@ -153,6 +223,10 @@ def generate_launch_description():
                     "topic_queue_size": "10",
                     "sync_queue_size": LaunchConfiguration("sync_queue_size"),
                 },
+            ),
+            OpaqueFunction(
+                function=_aruco_group,
+                condition=IfCondition(LaunchConfiguration("aruco")),
             ),
             Node(
                 package="rviz2",

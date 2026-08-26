@@ -8,6 +8,10 @@ from .models import SlamEvent
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+# Emitted by uav_aruco once a marker survives its continuous-detection window.
+_MARKER_CONFIRMED_RE = re.compile(
+    r"CONFIRMED marker (\d+) \[([^\]]+)\] after ([\d.]+)s / (\d+) frames"
+)
 
 
 class EventDetector:
@@ -152,10 +156,30 @@ class EventDetector:
             if event:
                 events.append(event)
 
+        marker_event = self._parse_marker_confirmation(line)
+        if marker_event:
+            events.append(marker_event)
+
         sync_event = self._parse_sync_report(line)
         if sync_event:
             events.append(sync_event)
         return events
+
+    def _parse_marker_confirmation(self, line: str) -> Optional[SlamEvent]:
+        """Surface a marker the ArUco node accepted after its hold time."""
+        match = _MARKER_CONFIRMED_RE.search(line)
+        if not match:
+            return None
+        marker_id, role, held, frames = match.groups()
+        return self._event(
+            f"aruco_confirmed_{marker_id}",
+            "success",
+            f"ArUco 마커 확정: {role} #{marker_id}",
+            f"{float(held):.1f}초 / {frames}프레임 연속 검출로 확정되었습니다. "
+            f"Map {self.current_map_id} 구간에 기록됩니다.",
+            line,
+            cooldown=0.5,
+        )
 
     def _parse_sync_report(self, line: str) -> Optional[SlamEvent]:
         if (

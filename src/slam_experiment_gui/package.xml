@@ -19,6 +19,7 @@
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-opencv</exec_depend>
   <exec_depend>ros2launch</exec_depend>
+  <exec_depend>uav_aruco</exec_depend>
   <exec_depend>uav_slam</exec_depend>
   <exec_depend>ugv_bringup</exec_depend>
 

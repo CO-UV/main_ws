@@ -23,6 +23,7 @@ def generate_launch_description():
     use_sim_time = LaunchConfiguration('use_sim_time')
     launch_rviz = LaunchConfiguration('launch_rviz')
     cloud_topic = LaunchConfiguration('cloud_topic')
+    marker_topic = LaunchConfiguration('marker_topic')
 
     rviz_node = Node(
         package='rviz2',
@@ -32,8 +33,9 @@ def generate_launch_description():
         condition=IfCondition(launch_rviz),
         arguments=[
             '-d', default_rviz,
-            '--ros-args', '-r',
-            ['/rtabmap_db/cloud_all:=', cloud_topic],
+            '--ros-args',
+            '-r', ['/rtabmap_db/cloud_all:=', cloud_topic],
+            '-r', ['/rtabmap_db/markers:=', marker_topic],
         ],
     )
 
@@ -47,6 +49,11 @@ def generate_launch_description():
         DeclareLaunchArgument('launch_rviz', default_value='true'),
         DeclareLaunchArgument(
             'cloud_topic', default_value='/rtabmap_db/cloud_all'
+        ),
+        DeclareLaunchArgument(
+            'marker_topic',
+            default_value='/rtabmap_db/markers',
+            description='Confirmed ArUco markers placed on the levelled map',
         ),
         Node(
             package='nav2_map_server',

@@ -1,0 +1,213 @@
+import math
+import sqlite3
+import struct
+
+import numpy as np
+import pytest
+
+from slam_experiment_gui.marker_map import (
+    align_markers,
+    node_stamps,
+    resolve_submap,
+    submap_transforms,
+)
+
+
+def pose_blob(x, y, z):
+    """A 3x4 row-major RTAB-Map pose blob with the given translation."""
+    values = [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z]
+    return struct.pack("<12f", *values)
+
+
+def make_database(path, nodes):
+    """nodes: iterable of (node_id, map_id, stamp)."""
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "CREATE TABLE Node (id INTEGER, map_id INTEGER, stamp FLOAT, pose BLOB)"
+    )
+    connection.executemany(
+        "INSERT INTO Node (id, map_id, stamp, pose) VALUES (?, ?, ?, ?)",
+        [(a, b, c, pose_blob(0.0, 0.0, 0.0)) for a, b, c in nodes],
+    )
+    connection.commit()
+    connection.close()
+    return path
+
+
+def rotation_about_x(degrees):
+    angle = math.radians(degrees)
+    cos, sin = math.cos(angle), math.sin(angle)
+    return [[1.0, 0.0, 0.0], [0.0, cos, -sin], [0.0, sin, cos]]
+
+
+def metadata_with(maps, excluded=()):
+    return {
+        "maps": [
+            {
+                "map_id": map_id,
+                "transform": {"rotation": rotation, "translation_m": translation},
+            }
+            for map_id, rotation, translation in maps
+        ],
+        "excluded_maps": [
+            {"map_id": map_id, "node_count": count} for map_id, count in excluded
+        ],
+    }
+
+
+def marker_record(marker_id=1, role="survivor", first=10.0, last=13.0,
+                  position=(1.0, 0.0, 0.0)):
+    return {
+        "marker_id": marker_id,
+        "role": role,
+        "detector": "opencv-aruco/DICT_4X4_50",
+        "marker_length_m": 0.181,
+        "first_stamp": first,
+        "last_stamp": last,
+        "held_seconds": last - first,
+        "sample_count": 45,
+        "position_spread_m": 0.01,
+        "reference_frame": "odom",
+        "reference_pose": {
+            "position_m": list(position),
+            "orientation_xyzw": [0.0, 0.0, 0.0, 1.0],
+        },
+    }
+
+
+@pytest.fixture
+def database(tmp_path):
+    return make_database(
+        str(tmp_path / "rtabmap.db"),
+        [(1, 0, 5.0), (2, 0, 6.0), (3, 1, 11.5), (4, 1, 12.5), (5, 2, 30.0)],
+    )
+
+
+def test_node_stamps_are_ordered_and_typed(database):
+    rows = node_stamps(database)
+    assert [row[2] for row in rows] == [0, 0, 1, 1, 2]
+    assert rows == sorted(rows)
+    assert all(isinstance(row[0], float) for row in rows)
+
+
+def test_resolve_submap_picks_the_nearest_node_in_time(database):
+    resolved = resolve_submap(11.6, node_stamps(database))
+    assert resolved["map_id"] == 1
+    assert resolved["nearest_node_id"] == 3
+    assert resolved["within_tolerance"] is True
+
+
+def test_resolve_submap_flags_a_marker_far_from_every_node(database):
+    resolved = resolve_submap(20.0, node_stamps(database))
+    assert resolved["within_tolerance"] is False
+    assert resolved["stamp_delta_s"] == pytest.approx(7.5)
+
+
+def test_resolve_submap_on_an_empty_database_returns_none():
+    assert resolve_submap(1.0, []) is None
+
+
+def test_submap_transforms_are_indexed_by_map_id():
+    transforms = submap_transforms(
+        metadata_with([(0, np.eye(3).tolist(), [0.0, 0.0, 0.0]),
+                       (1, rotation_about_x(90.0), [1.0, 2.0, 3.0])])
+    )
+    assert set(transforms) == {0, 1}
+    assert transforms[1]["rotation"].shape == (3, 3)
+    assert np.allclose(transforms[1]["translation_m"], [1.0, 2.0, 3.0])
+
+
+def test_marker_receives_its_own_submap_transform(database):
+    # The marker's stamps straddle map_id 1, so it must get map 1's rotation,
+    # not map 0's identity.
+    metadata = metadata_with(
+        [
+            (0, np.eye(3).tolist(), [0.0, 0.0, 0.0]),
+            (1, rotation_about_x(90.0), [0.0, 0.0, 5.0]),
+        ]
+    )
+    result = align_markers([marker_record(position=(1.0, 2.0, 0.0))], database, metadata)
+
+    assert result["unaligned"] == []
+    marker = result["markers"][0]
+    assert marker["submap"]["map_id"] == 1
+    # 90 deg about x maps (1, 2, 0) to (1, 0, 2), then +5 in z.
+    assert marker["aligned_position_m"] == pytest.approx([1.0, 0.0, 7.0], abs=1e-9)
+
+
+def test_alignment_matches_how_the_cloud_points_were_moved(database):
+    """The marker must move exactly like a point at the same coordinates."""
+    rotation = np.array(rotation_about_x(37.0))
+    translation = np.array([0.4, -1.2, 2.0])
+    metadata = metadata_with([(1, rotation.tolist(), translation.tolist())])
+    position = np.array([1.3, -0.7, 0.2])
+
+    result = align_markers([marker_record(position=position)], database, metadata)
+    expected = rotation @ position + translation
+    assert result["markers"][0]["aligned_position_m"] == pytest.approx(expected)
+
+
+def test_orientation_is_rotated_by_the_same_rotation(database):
+    metadata = metadata_with([(1, rotation_about_x(90.0), [0.0, 0.0, 0.0])])
+    result = align_markers([marker_record()], database, metadata)
+    quaternion = result["markers"][0]["aligned_orientation_xyzw"]
+    # Rotating identity by 90 deg about x gives (sin45, 0, 0, cos45).
+    assert quaternion == pytest.approx(
+        [math.sin(math.pi / 4), 0.0, 0.0, math.cos(math.pi / 4)], abs=1e-9
+    )
+
+
+def test_marker_in_an_excluded_submap_is_reported_not_guessed(database):
+    # map_id 1 was dropped by select_submaps, so no transform exists for it.
+    metadata = metadata_with(
+        [(0, np.eye(3).tolist(), [0.0, 0.0, 0.0])], excluded=[(1, 1)]
+    )
+    result = align_markers([marker_record()], database, metadata)
+
+    assert result["markers"] == []
+    assert len(result["unaligned"]) == 1
+    unaligned = result["unaligned"][0]
+    assert unaligned["marker_id"] == 1
+    assert "excluded from horizontal alignment" in unaligned["reason"]
+    # The unusable record must not carry an aligned position at all.
+    assert "aligned_position_m" not in unaligned
+
+
+def test_marker_without_a_reference_pose_is_reported(database):
+    record = marker_record()
+    del record["reference_pose"]
+    result = align_markers([record], database, metadata_with([(1, np.eye(3).tolist(), [0, 0, 0])]))
+    assert result["markers"] == []
+    assert "no reference_pose" in result["unaligned"][0]["reason"]
+
+
+def test_markers_are_matched_to_different_submaps(database):
+    metadata = metadata_with(
+        [
+            (0, np.eye(3).tolist(), [0.0, 0.0, 0.0]),
+            (1, np.eye(3).tolist(), [10.0, 0.0, 0.0]),
+        ]
+    )
+    records = [
+        marker_record(marker_id=1, role="ugv", first=5.0, last=6.0),
+        marker_record(marker_id=2, role="survivor", first=11.0, last=13.0),
+    ]
+    result = align_markers(records, database, metadata)
+
+    by_id = {item["marker_id"]: item for item in result["markers"]}
+    assert by_id[1]["submap"]["map_id"] == 0
+    assert by_id[2]["submap"]["map_id"] == 1
+    # Only the marker in map 1 picks up map 1's 10 m offset.
+    assert by_id[1]["aligned_position_m"][0] == pytest.approx(1.0)
+    assert by_id[2]["aligned_position_m"][0] == pytest.approx(11.0)
+
+
+def test_roles_and_provenance_survive_alignment(database):
+    metadata = metadata_with([(1, np.eye(3).tolist(), [0.0, 0.0, 0.0])])
+    result = align_markers([marker_record(role="survivor")], database, metadata)
+    marker = result["markers"][0]
+    assert marker["role"] == "survivor"
+    assert marker["detector"] == "opencv-aruco/DICT_4X4_50"
+    assert marker["source_frame"] == "odom"
+    assert marker["source_position_m"] == [1.0, 0.0, 0.0]
+    assert result["transform_formula"].startswith("aligned_xyz =")

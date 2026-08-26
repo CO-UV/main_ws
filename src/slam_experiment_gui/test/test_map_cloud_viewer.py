@@ -3,8 +3,10 @@ from pathlib import Path
 from slam_experiment_gui.map_cloud_viewer import (
     Nav2SessionLease,
     RVIZ_CLOUD_TOPIC,
+    RVIZ_MARKER_TOPIC,
     cloud_path,
     export_command,
+    marker_topic,
     nav2_launch_command,
     parse_arguments,
     rviz_command,
@@ -58,7 +60,13 @@ def test_rviz_command_remaps_shared_config_topic(tmp_path):
     command = rviz_command(config, topic)
 
     assert command[:3] == ["rviz2", "-d", str(config)]
-    assert command[-2:] == ["-r", f"{RVIZ_CLOUD_TOPIC}:={topic}"]
+    assert "-r" in command
+    assert f"{RVIZ_CLOUD_TOPIC}:={topic}" in command
+    # The marker overlay must follow the same viewer, or one window's markers
+    # would appear on another database's map.
+    assert (
+        f"{RVIZ_MARKER_TOPIC}:=/rtabmap_db/session_test21_123/markers" in command
+    )
 
 
 def test_horizontal_alignment_flag_is_available(tmp_path):
@@ -127,3 +135,14 @@ def test_nav2_session_lease_records_source_and_excludes_second_owner(
             raise AssertionError("A second Nav2 session acquired the same lock")
     finally:
         lease.close()
+
+
+def test_marker_topic_pairs_with_its_viewer_cloud_topic():
+    topic = "/rtabmap_db/session_test21_123/cloud_all"
+    assert marker_topic(topic) == "/rtabmap_db/session_test21_123/markers"
+
+
+def test_each_viewer_gets_its_own_marker_topic(tmp_path):
+    first = viewer_topic(tmp_path / "a" / "rtabmap.db", process_id=1)
+    second = viewer_topic(tmp_path / "b" / "rtabmap.db", process_id=2)
+    assert marker_topic(first) != marker_topic(second)

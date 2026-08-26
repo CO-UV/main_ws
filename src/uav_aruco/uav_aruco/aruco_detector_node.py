@@ -1,41 +1,99 @@
-"""
-ArUco marker detector with a distance-annotated debug image.
+"""ArUco marker detection that feeds confirmed markers into the SLAM map.
 
-Subscribes to the main-PC color stream (+ CameraInfo, + registered depth) and
-detects ArUco markers. For every marker it estimates range two independent
-ways and draws both onto a debug image:
+Runs alongside the camera-only SLAM pipeline as an independent node: it only
+subscribes to what the pipeline already publishes and never touches the TF
+tree, so it cannot perturb odometry or RTAB-Map.
+
+Per frame it detects markers and estimates range two independent ways, drawing
+both onto a debug image:
 
   * PnP range  -- solvePnP(IPPE_SQUARE) with the color CameraInfo and the
-    physical marker_length -> straight-line distance camera->marker (metres).
-    Also gives the 3D pose, drawn as an RGB axis on the marker.
+    physical marker_length -> the marker's full 6-DoF pose in the color
+    optical frame, drawn as an RGB axis on the marker.
   * depth  -- median of the registered depth image sampled in a small window
-    at the marker centre (metres). Independent of marker_length, so it is a
-    sanity check on the PnP range (and works even before CameraInfo arrives).
+    at the marker centre. Independent of marker_length, so it is a sanity
+    check on the PnP range.
+
+A single sighting is never recorded. Each sighting is transformed into the
+odometry frame via TF and fed to a tracker that only accepts a marker once it
+has been seen continuously for `hold_seconds` (3 s by default). Confirmed
+markers are appended to `marker_log_path` for the post-processing step that
+places them on the finished map.
+
+Why the odometry frame is the stored one: RTAB-Map's cloud export uses raw
+odometry poses, so a marker in the odom frame lives in the same space as the
+exported submap and survives horizontal alignment by that submap's own
+transform. The graph-optimized map-frame pose is stored alongside it, but only
+for reference -- see marker_log.py.
 
 Outputs:
   /main/aruco/debug_image   sensor_msgs/Image (bgr8) -- annotated view
-  /main/aruco/poses         geometry_msgs/PoseArray  -- marker poses in the
-                            color optical frame (empty when CameraInfo missing)
-
-OpenCV note: written to run on both the pre-4.7 aruco API (ROS Humble ships
-4.5.4) and the >=4.7 ArucoDetector API. Pose uses solvePnP + drawFrameAxes,
-which exist in both, instead of the removed estimatePoseSingleMarkers.
+  /main/aruco/poses         geometry_msgs/PoseArray  -- per-frame raw poses in
+                            the color optical frame (empty without CameraInfo)
+  /main/aruco/markers       visualization_msgs/MarkerArray -- confirmed
+                            markers only, in the map frame
 """
+from datetime import datetime
+from pathlib import Path
+
 import cv2
 import numpy as np
 import rclpy
 from cv_bridge import CvBridge
-from geometry_msgs.msg import Pose, PoseArray
+from geometry_msgs.msg import PoseArray
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import ColorRGBA
+from tf2_ros import Buffer, TransformListener
+from visualization_msgs.msg import Marker, MarkerArray
+
+from . import geometry, marker_log
+from .confirmation import ConfirmationTracker, Sighting
+from .detection import (
+    OpenCvArucoDetector,
+    is_allowed,
+    object_points,
+    parse_allowed_ids,
+    parse_marker_roles,
+    solve_marker_pose,
+)
 
 # BGR colours by range band (near -> far).
-_COLOR_NEAR = (80, 220, 80)     # green
-_COLOR_MID = (60, 210, 235)     # yellow
-_COLOR_FAR = (70, 120, 240)     # orange/red
+_COLOR_NEAR = (80, 220, 80)      # green
+_COLOR_MID = (60, 210, 235)      # yellow
+_COLOR_FAR = (70, 120, 240)      # orange/red
 _COLOR_NOPOSE = (200, 200, 200)  # grey: detected but no metric range
+_COLOR_CONFIRMED = (255, 160, 60)  # blue-ish: already confirmed
+
+# RViz colours by role.
+_ROLE_COLORS = {
+    "ugv": ColorRGBA(r=0.20, g=0.60, b=1.00, a=0.90),
+    "survivor": ColorRGBA(r=1.00, g=0.25, b=0.25, a=0.90),
+}
+_ROLE_COLOR_DEFAULT = ColorRGBA(r=0.85, g=0.85, b=0.20, a=0.90)
+
+_MAX_PENDING = 600
+
+
+class _Pending:
+    """A sighting waiting for the TF that turns it into an odom-frame pose."""
+
+    __slots__ = ("marker_id", "stamp", "time", "frame_id", "position",
+                 "orientation", "pnp_range_m", "depth_range_m")
+
+    def __init__(self, marker_id, stamp, time, frame_id, position, orientation,
+                 pnp_range_m, depth_range_m):
+        self.marker_id = marker_id
+        self.stamp = stamp
+        self.time = time
+        self.frame_id = frame_id
+        self.position = position
+        self.orientation = orientation
+        self.pnp_range_m = pnp_range_m
+        self.depth_range_m = depth_range_m
 
 
 class ArucoDetectorNode(Node):
@@ -43,7 +101,12 @@ class ArucoDetectorNode(Node):
         super().__init__("aruco_detector_node")
 
         self.declare_parameter("image_topic", "/main/uav/camera/color/image_raw")
-        self.declare_parameter("camera_info_topic", "/uav/camera/color/camera_info")
+        # The locally republished CameraInfo, not the UAV's. It is stamped to
+        # match each decompressed image and is RELIABLE, whereas the UAV's own
+        # topic may be BEST_EFFORT.
+        self.declare_parameter(
+            "camera_info_topic", "/main/uav/camera/color/camera_info"
+        )
         self.declare_parameter(
             "depth_topic", "/main/uav/camera/depth_registered/image_rect"
         )
@@ -56,36 +119,72 @@ class ArucoDetectorNode(Node):
         # Whitelist of marker IDs to keep, comma-separated string. "-1"
         # (default) or empty = keep all. e.g. "1" or "1,2,5".
         self.declare_parameter("allowed_ids", "-1")
+        # Mission roles: the UGV carries one marker, the survivor the other.
+        self.declare_parameter("marker_roles", "1:ugv,2:survivor")
         # Range colour bands (metres).
         self.declare_parameter("near_m", 1.0)
         self.declare_parameter("far_m", 3.0)
         self.declare_parameter("debug_image_topic", "/main/aruco/debug_image")
         self.declare_parameter("poses_topic", "/main/aruco/poses")
+        self.declare_parameter("markers_topic", "/main/aruco/markers")
 
-        self.use_depth = self.get_parameter("use_depth").value
-        self.marker_length = float(self.get_parameter("marker_length").value)
-        self.allowed_ids = self._parse_ids(self.get_parameter("allowed_ids").value)
-        self.near_m = float(self.get_parameter("near_m").value)
-        self.far_m = float(self.get_parameter("far_m").value)
+        # Frames. reference_frame must be the frame RTAB-Map's Node.pose lives
+        # in (odom), because that is what the cloud export and the horizontal
+        # alignment operate on.
+        self.declare_parameter("reference_frame", "odom")
+        self.declare_parameter("map_frame", "map")
+
+        # Confirmation policy.
+        self.declare_parameter("hold_seconds", 3.0)
+        self.declare_parameter("max_gap_seconds", 0.5)
+        self.declare_parameter("min_samples", 15)
+        self.declare_parameter("tf_timeout_seconds", 1.0)
+
+        # Where confirmed markers are appended. Empty disables persistence.
+        self.declare_parameter("marker_log_path", "")
 
         self.bridge = CvBridge()
-        self.K = None          # 3x3 intrinsics
-        self.dist = None       # distortion coeffs
-        self.latest_depth = None  # (np.ndarray, is_millimetres)
+        self.marker_length = float(self.get_parameter("marker_length").value)
+        self.use_depth = bool(self.get_parameter("use_depth").value)
+        self.near_m = float(self.get_parameter("near_m").value)
+        self.far_m = float(self.get_parameter("far_m").value)
+        self.allowed_ids = parse_allowed_ids(self.get_parameter("allowed_ids").value)
+        self.roles = parse_marker_roles(self.get_parameter("marker_roles").value)
+        self.reference_frame = str(self.get_parameter("reference_frame").value)
+        self.map_frame = str(self.get_parameter("map_frame").value)
+        self.tf_timeout = float(self.get_parameter("tf_timeout_seconds").value)
 
-        dict_name = self.get_parameter("dictionary").value
-        self._aruco_dict, self._detect = self._build_detector(dict_name)
+        log_path = str(self.get_parameter("marker_log_path").value).strip()
+        self.marker_log_path = Path(log_path).expanduser() if log_path else None
 
-        # marker-frame object points (centre origin), matching detectMarkers
-        # corner order: TL, TR, BR, BL with marker x-right, y-up, z-out.
-        h = self.marker_length / 2.0
-        self._objp = np.array(
-            [[-h, h, 0.0], [h, h, 0.0], [h, -h, 0.0], [-h, -h, 0.0]],
-            dtype=np.float32,
+        self.K = None
+        self.dist = None
+        self.latest_depth = None
+        self.latest_image_stamp = None
+        self._pending = []
+        self._confirmed = []
+        self._dropped_for_tf = 0
+
+        dictionary = str(self.get_parameter("dictionary").value)
+        self.detector = OpenCvArucoDetector(dictionary)
+        self._objp = object_points(self.marker_length)
+        self.tracker = ConfirmationTracker(
+            hold_seconds=float(self.get_parameter("hold_seconds").value),
+            max_gap_seconds=float(self.get_parameter("max_gap_seconds").value),
+            min_samples=int(self.get_parameter("min_samples").value),
         )
+
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
 
         sensor_qos = QoSProfile(depth=5)
         sensor_qos.reliability = ReliabilityPolicy.RELIABLE
+        # BEST_EFFORT accepts either a BEST_EFFORT or a RELIABLE publisher, so
+        # the detector keeps working whichever CameraInfo topic it is pointed
+        # at. A RELIABLE subscription silently receives nothing from the UAV's
+        # BEST_EFFORT publisher.
+        camera_info_qos = QoSProfile(depth=5)
+        camera_info_qos.reliability = ReliabilityPolicy.BEST_EFFORT
 
         self.debug_pub = self.create_publisher(
             Image, self.get_parameter("debug_image_topic").value, sensor_qos
@@ -93,11 +192,14 @@ class ArucoDetectorNode(Node):
         self.poses_pub = self.create_publisher(
             PoseArray, self.get_parameter("poses_topic").value, sensor_qos
         )
+        self.markers_pub = self.create_publisher(
+            MarkerArray, self.get_parameter("markers_topic").value, 1
+        )
         self.create_subscription(
             CameraInfo,
             self.get_parameter("camera_info_topic").value,
             self._on_camera_info,
-            sensor_qos,
+            camera_info_qos,
         )
         if self.use_depth:
             self.create_subscription(
@@ -109,44 +211,37 @@ class ArucoDetectorNode(Node):
         self.create_subscription(
             Image, self.get_parameter("image_topic").value, self._on_image, sensor_qos
         )
+        self.create_timer(0.05, self._resolve_pending)
+        self.create_timer(1.0, self._publish_markers)
 
         allow = "all" if -1 in self.allowed_ids else sorted(self.allowed_ids)
         self.get_logger().info(
-            f"aruco_detector: dict={dict_name} marker_length={self.marker_length:.3f}m "
-            f"allowed_ids={allow} use_depth={self.use_depth}"
+            f"aruco_detector: detector={self.detector.name} "
+            f"marker_length={self.marker_length:.3f}m allowed_ids={allow} "
+            f"roles={self.roles} use_depth={self.use_depth}"
         )
+        self.get_logger().info(
+            f"Confirming after {self.tracker.hold_seconds:.1f}s continuous "
+            f"detection (max gap {self.tracker.max_gap_seconds:.2f}s, at least "
+            f"{self.tracker.min_samples} samples); storing poses in "
+            f"'{self.reference_frame}'"
+        )
+        if self.marker_log_path is None:
+            self.get_logger().warning(
+                "marker_log_path is empty: confirmed markers will be reported "
+                "but not saved, so they cannot be placed on the finished map"
+            )
+        else:
+            self.get_logger().info(
+                f"Confirmed markers append to {self.marker_log_path}"
+            )
         self.get_logger().warning(
             "marker_length is the OUTER black-border side in metres -- measure "
             "the printed marker and set it, or the PnP range will be wrong."
         )
 
-    # -- detector construction (version-adaptive) ---------------------------
-    def _build_detector(self, dict_name):
-        aruco = cv2.aruco
-        key = getattr(aruco, dict_name, None)
-        if key is None:
-            self.get_logger().warning(
-                f"unknown dictionary '{dict_name}', falling back to DICT_4X4_50"
-            )
-            key = aruco.DICT_4X4_50
-        adict = aruco.getPredefinedDictionary(key)
-
-        if hasattr(aruco, "ArucoDetector"):  # OpenCV >= 4.7
-            params = aruco.DetectorParameters()
-            params.cornerRefinementMethod = aruco.CORNER_REFINE_SUBPIX
-            detector = aruco.ArucoDetector(adict, params)
-
-            def _detect(gray):
-                return detector.detectMarkers(gray)
-
-        else:  # OpenCV <= 4.6 (Humble default: 4.5.4)
-            params = aruco.DetectorParameters_create()
-            params.cornerRefinementMethod = aruco.CORNER_REFINE_SUBPIX
-
-            def _detect(gray):
-                return aruco.detectMarkers(gray, adict, parameters=params)
-
-        return adict, _detect
+    def role_for(self, marker_id: int) -> str:
+        return self.roles.get(int(marker_id), "unknown")
 
     # -- subscriptions ------------------------------------------------------
     def _on_camera_info(self, msg):
@@ -173,62 +268,75 @@ class ArucoDetectorNode(Node):
             )
             return
 
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self.latest_image_stamp = stamp
+
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        corners, ids, rejected = self._detect(gray)
+        observations, rejected = self.detector.detect(gray)
 
         poses = PoseArray()
         poses.header = msg.header
 
         n_drawn = 0
-        if ids is not None:
-            for marker_corners, marker_id in zip(corners, ids.flatten()):
-                if -1 not in self.allowed_ids and int(marker_id) not in self.allowed_ids:
-                    continue
-                self._annotate_marker(frame, marker_corners, int(marker_id), poses)
-                n_drawn += 1
+        for observation in observations:
+            if not is_allowed(observation.marker_id, self.allowed_ids):
+                continue
+            self._handle_observation(frame, observation, msg, stamp, poses)
+            n_drawn += 1
 
-        self._draw_hud(frame, n_drawn, 0 if rejected is None else len(rejected))
+        self._draw_hud(frame, n_drawn, rejected)
 
         self.poses_pub.publish(poses)
         debug_msg = self.bridge.cv2_to_imgmsg(frame, encoding="bgr8")
         debug_msg.header = msg.header
         self.debug_pub.publish(debug_msg)
 
-    # -- per-marker annotation ---------------------------------------------
-    def _annotate_marker(self, frame, marker_corners, marker_id, poses):
-        pts = marker_corners.reshape(4, 2)
-        center = pts.mean(axis=0)
+    # -- per-marker handling -----------------------------------------------
+    def _handle_observation(self, frame, observation, msg, stamp, poses):
+        pts = observation.corners
+        center = observation.center
         cx, cy = int(round(center[0])), int(round(center[1]))
 
-        pnp_xyz = None    # (x, y, z) of marker in the color optical frame [m]
-        pnp_range = None  # straight-line distance = ||(x, y, z)|| [m]
-        if self.K is not None:
-            ok, rvec, tvec = cv2.solvePnP(
-                self._objp,
-                pts.astype(np.float32),
-                self.K,
-                self.dist,
-                flags=cv2.SOLVEPNP_IPPE_SQUARE,
-            )
-            if ok:
-                # optical frame: x=right, y=down, z=forward (out of the lens).
-                pnp_xyz = tuple(float(v) for v in tvec.flatten())
-                pnp_range = float(np.linalg.norm(tvec))
-                cv2.drawFrameAxes(
-                    frame, self.K, self.dist, rvec, tvec, self.marker_length * 0.5, 2
-                )
-                poses.poses.append(self._pose_from_rtvec(rvec, tvec))
-
         depth_range = self._sample_depth(cx, cy)
+        pnp_xyz = None
+        pnp_range = None
+        if self.K is not None:
+            solved = solve_marker_pose(pts, self._objp, self.K, self.dist)
+            if solved is not None:
+                position, quaternion, rvec = solved
+                pnp_xyz = tuple(float(value) for value in position)
+                pnp_range = float(np.linalg.norm(position))
+                cv2.drawFrameAxes(
+                    frame,
+                    self.K,
+                    self.dist,
+                    rvec,
+                    position.reshape(3, 1),
+                    self.marker_length * 0.5,
+                    2,
+                )
+                # Keep publishing the raw per-frame pose stream unchanged.
+                poses.poses.append(self._pose_message(position, quaternion))
+                self._queue_sighting(
+                    observation.marker_id,
+                    stamp,
+                    msg.header,
+                    position,
+                    quaternion,
+                    pnp_range,
+                    depth_range,
+                )
 
-        # Colour/label from the best available metric range (PnP preferred).
         range_m = pnp_range if pnp_range is not None else depth_range
-        color = self._range_color(range_m)
+        progress = self.tracker.progress().get(observation.marker_id)
+        confirmed = bool(progress and progress[2])
+        color = _COLOR_CONFIRMED if confirmed else self._range_color(range_m)
 
         cv2.polylines(frame, [pts.astype(np.int32)], True, color, 2, cv2.LINE_AA)
         cv2.circle(frame, (cx, cy), 4, color, -1, cv2.LINE_AA)
 
-        lines = [f"ID {marker_id}"]
+        role = self.role_for(observation.marker_id)
+        lines = [f"ID {observation.marker_id} [{role}]"]
         if pnp_xyz is not None:
             x, y, z = pnp_xyz
             lines.append(f"x{x:+.2f} y{y:+.2f} z{z:+.2f} m")
@@ -237,7 +345,191 @@ class ArucoDetectorNode(Node):
             lines.append(f"depth(z) {depth_range:.2f} m")
         if len(lines) == 1:
             lines.append("no range")
+        if confirmed:
+            lines.append("CONFIRMED")
+        elif progress is not None:
+            lines.append(
+                f"hold {progress[0]:.1f}/{self.tracker.hold_seconds:.1f}s "
+                f"({progress[1]} frames)"
+            )
         self._draw_label(frame, pts, lines, color)
+
+    def _queue_sighting(
+        self, marker_id, stamp, header, position, quaternion, pnp_range, depth_range
+    ):
+        """Hold the sighting until the odometry TF for its stamp is available.
+
+        Resolving TF inside this callback with a timeout would block the
+        executor that feeds the TF buffer, so the lookup is retried from a
+        timer instead.
+        """
+        self._pending.append(
+            _Pending(
+                marker_id=marker_id,
+                stamp=stamp,
+                time=Time.from_msg(header.stamp),
+                frame_id=header.frame_id,
+                position=position,
+                orientation=quaternion,
+                pnp_range_m=pnp_range,
+                depth_range_m=depth_range,
+            )
+        )
+        if len(self._pending) > _MAX_PENDING:
+            del self._pending[: len(self._pending) - _MAX_PENDING]
+
+    # -- TF resolution and confirmation ------------------------------------
+    def _lookup(self, target_frame, source_frame, time):
+        """Non-blocking TF lookup; returns (translation, quaternion) or None."""
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                target_frame, source_frame, time
+            )
+        except Exception:  # noqa: BLE001 -- tf2 raises several unrelated types
+            return None
+        translation = transform.transform.translation
+        rotation = transform.transform.rotation
+        return (
+            np.array([translation.x, translation.y, translation.z]),
+            np.array([rotation.x, rotation.y, rotation.z, rotation.w]),
+        )
+
+    def _resolve_pending(self):
+        if not self._pending:
+            return
+        latest = self.latest_image_stamp
+        still_pending = []
+        for item in self._pending:
+            resolved = self._lookup(self.reference_frame, item.frame_id, item.time)
+            if resolved is None:
+                if latest is not None and latest - item.stamp > self.tf_timeout:
+                    self._dropped_for_tf += 1
+                    self.get_logger().warning(
+                        f"No {self.reference_frame} -> {item.frame_id} transform "
+                        f"for marker {item.marker_id} at t={item.stamp:.3f}; "
+                        f"dropped {self._dropped_for_tf} sightings so far",
+                        throttle_duration_sec=5.0,
+                    )
+                    continue
+                still_pending.append(item)
+                continue
+
+            translation, rotation = resolved
+            position, orientation = geometry.compose(
+                translation, rotation, item.position, item.orientation
+            )
+            confirmation = self.tracker.add(
+                Sighting(
+                    marker_id=item.marker_id,
+                    stamp=item.stamp,
+                    position_m=position,
+                    orientation_xyzw=orientation,
+                    pnp_range_m=item.pnp_range_m,
+                    depth_range_m=item.depth_range_m,
+                )
+            )
+            if confirmation is not None:
+                self._on_confirmed(confirmation, item.time)
+        self._pending = still_pending
+        if latest is not None:
+            self.tracker.expire(latest)
+
+    def _on_confirmed(self, confirmation, time):
+        role = self.role_for(confirmation.marker_id)
+        map_position = map_orientation = None
+        resolved = self._lookup(self.map_frame, self.reference_frame, time)
+        if resolved is None:
+            self.get_logger().warning(
+                f"No {self.map_frame} -> {self.reference_frame} transform for "
+                f"marker {confirmation.marker_id}; recording the "
+                f"{self.reference_frame} pose only"
+            )
+        else:
+            map_position, map_orientation = geometry.compose(
+                resolved[0],
+                resolved[1],
+                confirmation.position_m,
+                confirmation.orientation_xyzw,
+            )
+
+        record = marker_log.confirmation_record(
+            confirmation,
+            role=role,
+            reference_frame=self.reference_frame,
+            detector=self.detector.name,
+            marker_length_m=self.marker_length,
+            map_frame=self.map_frame,
+            map_position=map_position,
+            map_orientation=map_orientation,
+            confirmed_at=datetime.now().isoformat(timespec="milliseconds"),
+        )
+        self._confirmed.append(record)
+
+        position = confirmation.position_m
+        self.get_logger().info(
+            f"CONFIRMED marker {confirmation.marker_id} [{role}] after "
+            f"{confirmation.held_seconds:.1f}s / {confirmation.sample_count} frames: "
+            f"{self.reference_frame} xyz "
+            f"({position[0]:+.2f}, {position[1]:+.2f}, {position[2]:+.2f}) m, "
+            f"spread {confirmation.position_spread_m:.3f} m"
+        )
+        if self.marker_log_path is not None:
+            try:
+                marker_log.append_record(self.marker_log_path, record)
+            except OSError as error:
+                self.get_logger().error(
+                    f"Could not append to {self.marker_log_path}: {error}"
+                )
+        self._publish_markers()
+
+    def _publish_markers(self):
+        if not self._confirmed:
+            return
+        array = MarkerArray()
+        for index, record in enumerate(marker_log.latest_per_marker(self._confirmed)):
+            pose_source = record.get("map_frame")
+            if pose_source is None:
+                continue
+            color = _ROLE_COLORS.get(record["role"], _ROLE_COLOR_DEFAULT)
+            body = Marker()
+            body.header.frame_id = self.map_frame
+            body.header.stamp = self.get_clock().now().to_msg()
+            body.ns = "aruco_confirmed"
+            body.id = index * 2
+            body.type = Marker.CUBE
+            body.action = Marker.ADD
+            body.pose.position.x = pose_source["position_m"][0]
+            body.pose.position.y = pose_source["position_m"][1]
+            body.pose.position.z = pose_source["position_m"][2]
+            (
+                body.pose.orientation.x,
+                body.pose.orientation.y,
+                body.pose.orientation.z,
+                body.pose.orientation.w,
+            ) = pose_source["orientation_xyzw"]
+            body.scale.x = self.marker_length
+            body.scale.y = self.marker_length
+            body.scale.z = 0.01
+            body.color = color
+
+            label = Marker()
+            label.header = body.header
+            label.ns = "aruco_confirmed"
+            label.id = index * 2 + 1
+            label.type = Marker.TEXT_VIEW_FACING
+            label.action = Marker.ADD
+            label.pose.position.x = body.pose.position.x
+            label.pose.position.y = body.pose.position.y
+            label.pose.position.z = body.pose.position.z + 0.25
+            label.pose.orientation.w = 1.0
+            label.scale.z = 0.20
+            label.color = color
+            label.text = f"{record['role']} #{record['marker_id']}"
+
+            array.markers.append(body)
+            array.markers.append(label)
+        if array.markers:
+            self.markers_pub.publish(array)
 
     def _sample_depth(self, cx, cy):
         if not self.use_depth or self.latest_depth is None:
@@ -281,65 +573,32 @@ class ArucoDetectorNode(Node):
             cv2.putText(frame, text, (x + pad, ty), font, scale, color, thick, cv2.LINE_AA)
 
     def _draw_hud(self, frame, n_markers, n_rejected):
-        txt = f"markers: {n_markers}   rejected: {n_rejected}"
+        confirmed = len(marker_log.latest_per_marker(self._confirmed))
+        txt = (
+            f"markers: {n_markers}   rejected: {n_rejected}   "
+            f"confirmed: {confirmed}"
+        )
         if self.K is None:
             txt += "   [waiting camera_info -> no PnP range]"
+        if self._pending:
+            txt += f"   [tf pending {len(self._pending)}]"
         cv2.putText(
             frame, txt, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
             (255, 255, 255), 2, cv2.LINE_AA,
         )
 
     @staticmethod
-    def _parse_ids(raw):
-        # "-1"/"" -> {-1} (all); "1,2" -> {1, 2}
-        ids = set()
-        for tok in str(raw).replace(" ", "").split(","):
-            if tok:
-                try:
-                    ids.add(int(tok))
-                except ValueError:
-                    continue
-        return ids or {-1}
+    def _pose_message(position, quaternion):
+        from geometry_msgs.msg import Pose
 
-    @staticmethod
-    def _pose_from_rtvec(rvec, tvec):
-        R, _ = cv2.Rodrigues(rvec)
         pose = Pose()
-        pose.position.x = float(tvec[0])
-        pose.position.y = float(tvec[1])
-        pose.position.z = float(tvec[2])
-        # rotation matrix -> quaternion
-        t = np.trace(R)
-        if t > 0:
-            s = np.sqrt(t + 1.0) * 2
-            w = 0.25 * s
-            x = (R[2, 1] - R[1, 2]) / s
-            y = (R[0, 2] - R[2, 0]) / s
-            z = (R[1, 0] - R[0, 1]) / s
-        else:
-            i = np.argmax([R[0, 0], R[1, 1], R[2, 2]])
-            if i == 0:
-                s = np.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2
-                w = (R[2, 1] - R[1, 2]) / s
-                x = 0.25 * s
-                y = (R[0, 1] + R[1, 0]) / s
-                z = (R[0, 2] + R[2, 0]) / s
-            elif i == 1:
-                s = np.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2
-                w = (R[0, 2] - R[2, 0]) / s
-                x = (R[0, 1] + R[1, 0]) / s
-                y = 0.25 * s
-                z = (R[1, 2] + R[2, 1]) / s
-            else:
-                s = np.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2
-                w = (R[1, 0] - R[0, 1]) / s
-                x = (R[0, 2] + R[2, 0]) / s
-                y = (R[1, 2] + R[2, 1]) / s
-                z = 0.25 * s
-        pose.orientation.x = float(x)
-        pose.orientation.y = float(y)
-        pose.orientation.z = float(z)
-        pose.orientation.w = float(w)
+        pose.position.x = float(position[0])
+        pose.position.y = float(position[1])
+        pose.position.z = float(position[2])
+        pose.orientation.x = float(quaternion[0])
+        pose.orientation.y = float(quaternion[1])
+        pose.orientation.z = float(quaternion[2])
+        pose.orientation.w = float(quaternion[3])
         return pose
 
 

@@ -177,6 +177,20 @@ Wi-Fi/DDS에서 늦게 도착한 중복 프레임은 압축 해제 노드가 제
 순서대로 처리한다. 관련 진단 기록은
 [0708_camera_only_tf_stamp_issue.md](0708_camera_only_tf_stamp_issue.md)를 참고한다.
 
+### ArUco 마커
+
+`slam_bringup.launch.py`는 ArUco 검출 노드를 함께 띄운다. 3초 연속으로 검출된
+마커만 최종 검출로 인정해 `maps/<맵이름>/aruco_markers.jsonl`에 odom 프레임으로
+기록하고, 맵 후처리 때 점군과 동일한 수평 정합 변환을 받아 RViz에 표시된다.
+
+```bash
+ros2 launch uav_slam slam_bringup.launch.py marker_roles:="3:ugv,7:survivor"
+ros2 launch uav_slam slam_bringup.launch.py aruco:=false
+```
+
+마커 ID와 역할, `marker_length` 실측값 반영, 후처리 정합 방식은
+[ARUCO_MARKER_MAPPING.md](ARUCO_MARKER_MAPPING.md)에 정리돼 있다.
+
 ### Camera-only 맵의 수평 기준
 
 Camera-only 구성에는 IMU 중력 방향이 없으므로 RTAB-Map은 바닥을 자동으로

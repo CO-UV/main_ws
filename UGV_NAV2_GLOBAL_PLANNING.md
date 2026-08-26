@@ -31,7 +31,9 @@ RViz 표시는 다음 의미다.
 - 흰색: 관측되어 주행 가능한 셀
 - 검정: 높이 단차로 판정된 장애물 셀
 - 회색: 관측되지 않은 미지 셀
-- RGB 점군: ArUco 위치를 사람이 식별하기 위한 원본 색상 기준면
+- RGB 점군: 지형을 사람이 식별하기 위한 원본 색상 기준면
+- 파랑/빨강 사각형과 라벨: SLAM 중 확정된 ArUco 마커(`ugv` / `survivor`).
+  맵과 동일한 수평 정합 변환을 받은 위치다 — [ARUCO_MARKER_MAPPING.md](ARUCO_MARKER_MAPPING.md) 참고
 - 반투명 costmap 색상: 검정 장애물에서 0.50 m까지 적용되는 inflation 비용
 
 RViz Displays 패널의 **Obstacle Padding (0.50 m)** 항목으로 패딩 표시만 따로
@@ -101,9 +103,15 @@ ros2 run slam_experiment_gui slam_map_viewer MAP/rtabmap.db \
 
 ## 자동 ArUco 연동 시 필요한 작업
 
-자동 탐색으로 전환할 때는 검출된 ArUco pose를 카메라 optical frame에서 `map`
-frame으로 TF 변환한 다음 `PoseStamped` 목표로 전달하면 된다. 실제 목표는 마커
-중심보다 UGV의 안전 정지 거리만큼 떨어진 접근 pose로 계산해야 한다.
+카메라 optical frame에서 맵 좌표로의 변환은 이미 되어 있다. `slam_bringup`이
+함께 띄우는 ArUco 노드가 3초 연속 검출로 확정된 마커를 odom 프레임에 기록하고,
+후처리가 맵과 같은 수평 정합 변환을 적용해
+`horizontal_aligned_auto/aligned_markers.json`에 남긴다.
+
+남은 일은 그 파일에서 `role`이 `survivor`인 마커의 `aligned_position_m`을 읽어
+`PoseStamped` 목표로 넘기는 것이다. 실제 목표는 마커 중심이 아니라 UGV의 안전
+정지 거리만큼 떨어진 접근 pose로 계산해야 하고, 마커 중심 셀이 검정 장애물이면
+인접한 흰색 셀을 골라야 한다.
 
 실차 localization이 준비되면 `broadcast_initial_tf`를 `false`로 바꾸고 AMCL 또는
 차량 localization이 제공하는 `map -> odom -> base_link` TF를 사용한다. 이후
