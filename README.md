@@ -188,69 +188,27 @@ ros2 launch uav_slam slam_bringup.launch.py marker_roles:="3:ugv,7:survivor"
 ros2 launch uav_slam slam_bringup.launch.py aruco:=false
 ```
 
-마커 ID와 역할, `marker_length` 실측값 반영, 후처리 정합 방식은
-[ARUCO_MARKER_MAPPING.md](ARUCO_MARKER_MAPPING.md)에 정리돼 있다.
-
-### Camera-only 맵의 수평 기준
-
-Camera-only 구성에는 IMU 중력 방향이 없으므로 RTAB-Map은 바닥을 자동으로
-수평면으로 정렬하지 않는다. 시작 시점의 `base_link` 자세가 `map`의 기준이 되고,
-visual odometry의 roll/pitch 오차가 누적되면 실제로 평평한 바닥도 진행 방향을 따라
-휘어질 수 있다. odometry가 reset되어 새 map ID가 생성되면 맵 조각마다 수평 기준이
-달라질 수도 있다.
-
-현재 `camera_only.urdf.xacro`는 카메라 장착 자세를 roll 0도, pitch 90도, yaw
-0도로 가정한다. 실제 장착각이 이 값과 다르거나 시작할 때 기체가 기울어져 있으면
-맵 전체에 일정한 기울기가 생기므로, 실제 장착 roll/pitch를 측정해 URDF에 반영하고
-기체를 수평으로 둔 상태에서 SLAM을 시작해야 한다.
-
-증상은 다음과 같이 구분한다.
-
-| 증상 | 우선 확인할 원인 |
-|---|---|
-| 단일 Depth 점군부터 일정하게 기울어짐 | 카메라 장착 TF 또는 시작 자세 |
-| 단일 Depth 점군의 평면 자체가 휘어짐 | Depth intrinsics, depth scale 또는 왜곡 |
-| 시작은 평평하지만 이동할수록 휘어짐 | VO roll/pitch 누적 오차와 RGB-D 처리 공백 |
-| 구간마다 각도가 갑자기 달라짐 | odometry reset과 분리된 map ID |
-
-고도가 변하는 UAV에 `Reg/Force3DoF=true`를 적용하면 `z`까지 고정되므로 적합하지
-않다. 기체가 항상 수평이라는 제한된 시험에서는 VO 위치의 `x, y, z`와 yaw만
-남기는 4DoF 출력 필터를 사용할 수 있다. 실제 비행체는 이동할 때 roll/pitch가
-변하므로 이를 무조건 0으로 만들면 점군이 왜곡될 수 있다. IMU 없이 실제 비행을
-지원하려면 아래처럼 등록된 Depth의 바닥 평면 normal로 roll/pitch를 추정하는
-별도 보정 단계가 필요하다.
-
-```text
-RGB-D -> rgbd_odometry (/vo/odom_raw)
-                     + registered Depth 바닥 평면 추정
-                     -> x/y/z/yaw 유지, roll/pitch 보정
-                     -> /vo/odom + odom->base_link TF
-                     -> RTAB-Map
-```
-
-수평 보정은 VO 추적 실패를 복구하지 않는다. registered Depth의 처리율 저하나 긴
-프레임 공백으로 odometry reset이 반복되는 경우에는 입력 파이프라인을 먼저
-안정화해야 한다.
-
-## 10. ArUco 마커 검출
-
-등록된 depth와 color camera info를 사용해 ArUco pose와 거리 표시 영상을 발행한다.
-`marker_length`는 인쇄된 마커의 바깥쪽 검은 테두리 한 변을 미터 단위로 지정한다.
-
-```bash
-ros2 launch uav_aruco aruco_detector.launch.py marker_length:=0.181
-ros2 run rqt_image_view rqt_image_view /main/aruco/debug_image
-```
-
-특정 ID만 검출하려면 쉼표로 구분한다.
+SLAM 없이 검출만 확인하려면 따로 띄울 수도 있다.
 
 ```bash
 ros2 launch uav_aruco aruco_detector.launch.py allowed_ids:="1,2"
+ros2 run rqt_image_view rqt_image_view /main/aruco/debug_image
 ```
 
-주요 출력은 `/main/aruco/debug_image`와 `/main/aruco/poses`다.
+마커 ID와 역할, `marker_length` 실측값 반영, 3초 연속 검출 확정 규칙, 후처리
+정합 방식은 [ARUCO_MARKER_MAPPING.md](ARUCO_MARKER_MAPPING.md)에 정리돼 있다.
 
-## 11. SLAM 실험 GUI
+### Camera-only 맵의 수평 기준
+
+IMU 중력 방향이 없으므로 RTAB-Map은 바닥을 자동으로 수평 정렬하지 않는다. 시작
+시점의 `base_link` 자세가 `map`의 기준이 되므로, 장착각을 실측해 URDF에 반영하고
+기체를 수평으로 둔 상태에서 시작해야 한다.
+
+기울기 증상별 원인 구분, 4DoF 출력 필터의 한계, 후처리 수평화는
+[MAIN_PC_SLAM_SETUP.md](MAIN_PC_SLAM_SETUP.md)의 "Camera-only 지도 수평 기준"에
+정리돼 있다.
+
+## 10. SLAM 실험 GUI
 
 맵 이름별 DB 저장, camera-only SLAM 시작/정상 종료, 실시간 로그와 odometry/loop
 closure 알림, 종료 후 map ID 분석을 한 화면에서 수행한다. `/vo/odom` 수신 상태와
@@ -272,14 +230,20 @@ DB는 기본적으로 덮어쓰지 않으며, 이어서 매핑할 때만 GUI의 
 
 ## 문서 구성
 
-- **README.md** (이 문서) — 새 머신에 처음부터 재현하는 설치 가이드
-- **[MAIN_PC_SETUP.md](MAIN_PC_SETUP.md)** — 워크스페이스/노드 구조 설계 배경
-- **[TROUBLESHOOTING.md](TROUBLESHOOTING.md)** — 색상 깨짐, 프레임 드롭 등
-  실제로 겪은 문제의 원인 분석과 해결 기록 (같은 증상 재발 시 먼저 확인)
-- **[0708_camera_only_tf_stamp_issue.md](0708_camera_only_tf_stamp_issue.md)** —
-  camera-only SLAM의 TF timestamp 및 중복 publisher 진단 기록
-- **[V4L2_RGBD_SYNC_PLAN.md](V4L2_RGBD_SYNC_PLAN.md)** — V4L2 송신 구조를
-  유지하면서 capture timestamp와 RGB-D 동기화를 개선하는 단계별 계획
+문서는 각각 하나의 주제를 소유하고, 겹치는 내용은 링크로만 참조한다.
+
+| 문서 | 소유 주제 |
+|---|---|
+| **README.md** (이 문서) | 새 머신에 처음부터 재현하는 설치·실행 가이드 |
+| [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) | UAV–UGV 협력 재난 대응 시스템의 전체 목표와 역할 분담 |
+| [MAIN_PC_SETUP.md](MAIN_PC_SETUP.md) | 수신 파이프라인을 왜 이렇게 짰는지에 대한 설계 배경 |
+| [MAIN_PC_SLAM_SETUP.md](MAIN_PC_SLAM_SETUP.md) | Camera-only RGB-D SLAM 구성, 런치 인자, 수평 기준 |
+| [ARUCO_MARKER_MAPPING.md](ARUCO_MARKER_MAPPING.md) | ArUco 마커 확정 규칙과 맵 좌표 기록·정합 |
+| [HORIZONTAL_ALIGNMENT_METHOD.md](HORIZONTAL_ALIGNMENT_METHOD.md) | map_id별 서브맵 자동 수평화 알고리즘 |
+| [UGV_NAV2_GLOBAL_PLANNING.md](UGV_NAV2_GLOBAL_PLANNING.md) | 2.5D 맵에서 UGV Nav2 글로벌 경로 생성 |
+| [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | 색상 깨짐, 프레임 드롭 등 실제로 겪은 문제의 원인 분석 |
+| [0708_camera_only_tf_stamp_issue.md](0708_camera_only_tf_stamp_issue.md) | TF timestamp와 중복 publisher 진단 기록 |
+| [V4L2_RGBD_SYNC_PLAN.md](V4L2_RGBD_SYNC_PLAN.md) | 송신부 capture timestamp / RGB-D 동기화 개선 계획 |
 
 ## 저장소 구조
 
@@ -291,9 +255,17 @@ main_ws/
 ├── scripts/
 │   ├── start_discovery_server.sh        # Discovery Server 실행 스크립트
 │   └── fastdds_shm_profile.xml          # SHM 전송 강제 + 세그먼트 8MB 프로파일
+├── maps/                                # 실험 산출물 (git 제외)
+│   └── <맵이름>/
+│       ├── rtabmap.db                   # RTAB-Map 데이터베이스
+│       ├── aruco_markers.jsonl          # 확정된 ArUco 마커 (odom 프레임)
+│       ├── ros_*.log, events_*.jsonl    # 원본 로그와 해석된 이벤트
+│       └── horizontal_aligned_auto/     # 수평 정합 점군, 2.5D/Nav2 맵, 정합 마커
+├── bags/                                # 녹화한 rosbag (git 제외)
 └── src/
-    ├── uav_camera_receiver/             # 압축 해제 노드 (color/depth)
-    ├── uav_slam/                        # Camera-only RGB-D VO, RTAB-Map bringup
-    ├── slam_experiment_gui/              # 실험 실행, 로그 해석, DB 요약 GUI
-    └── uav_aruco/                       # ArUco 검출, pose/거리 발행
+    ├── uav_camera_receiver/             # 압축 해제, CameraInfo 재발행, stamp 모니터
+    ├── uav_slam/                        # Camera-only RGB-D VO + RTAB-Map bringup
+    ├── uav_aruco/                       # ArUco 검출, 3초 확정, 마커 기록
+    ├── slam_experiment_gui/             # 실험 GUI, 수평 정합, 2.5D/Nav2 맵 생성
+    └── ugv_bringup/                     # Nav2 글로벌 경로 계획, pure-pursuit
 ```

@@ -5,8 +5,8 @@
 이 저장소(`uav_ws`)와는 별개의 워크스페이스이며, 이 문서는 참고용으로 `uav_ws`
 저장소에 같이 보관한다.
 
-받아야 하는 토픽 목록과 메시지 형식 자체는 [README.md](README.md)의
-[메인 PC에서 각 토픽 수신하는 법](README.md#메인-pc에서-각-토픽-수신하는-법) 절을 따른다.
+받아야 하는 토픽 목록과 실행 절차는
+[README.md의 "카메라 수신 노드 실행"](README.md#7-카메라-수신-노드-실행)을 따른다.
 이 문서는 그걸 실제로 동작시키기 위한 **환경 설정 + 워크스페이스/노드 구조**를 다룬다.
 
 > **참고**: 이 문서 작성 이후, 실제로는 멀티캐스트 discovery가 막힌 네트워크(핫스팟)
@@ -38,7 +38,7 @@ sudo apt install -y \
   python3-colcon-common-extensions
 ```
 
-## 2. 환경변수 설정 (오늘 겪었던 문제들 기준)
+## 2. 환경변수를 이렇게 두는 이유
 
 `~/.bashrc`에 두 머신 모두 동일하게:
 
@@ -48,9 +48,9 @@ export ROS_DOMAIN_ID=23   # UAV와 반드시 동일한 값
 ```
 
 Discovery Server를 쓰지 않는다면 `ROS_DISCOVERY_SERVER`는 아예 설정하지 말 것 (설정해두고
-서버가 안 떠 있으면 discovery 자체가 실패한다 — 오늘 겪은 문제).
+서버가 안 떠 있으면 discovery 자체가 실패한다 — 실제로 겪은 문제).
 
-**주의할 점 (오늘 트러블슈팅에서 확인된 것들):**
+**진단하며 확인된 주의점:**
 
 - `.bashrc`를 고쳐도 **이미 열려 있던 터미널에는 반영되지 않는다.** 새 터미널을 열거나
   `source ~/.bashrc`를 다시 실행해야 한다.
@@ -63,174 +63,50 @@ Discovery Server를 쓰지 않는다면 `ROS_DISCOVERY_SERVER`는 아예 설정�
 - 그래도 안 보이면 UAV 쪽에서 실제로 노드가 떠 있는지, 같은 AP/서브넷에 있는지부터
   확인할 것 (`ros2 node list`, `ping <라즈베리파이 IP>`).
 
-## 3. `main_ws` 워크스페이스 구조
+## 3. 워크스페이스 구조
 
-프로젝트 설계상 메인 PC는 UAV의 압축 영상을 압축 해제해서 내부적으로
-`/main/uav/...` 네임스페이스로 다시 발행하고, 그 뒤에 Visual SLAM / ArUco 노드가
-그 raw 이미지를 구독하는 구조를 권장한다. 패키지 하나로 시작하면 충분하다.
+메인 PC는 UAV의 압축 영상을 압축 해제해서 `/main/uav/...` 네임스페이스로 다시
+발행하고, SLAM과 ArUco 노드가 그 raw 이미지를 구독한다. 이 분리 덕분에 수신
+문제와 SLAM 문제를 따로 진단할 수 있다.
 
-```text
-main_ws/
-└── src/
-    └── uav_camera_receiver/
-        ├── package.xml
-        ├── setup.py
-        ├── setup.cfg
-        ├── resource/
-        │   └── uav_camera_receiver
-        ├── launch/
-        │   └── uav_camera_receiver.launch.py
-        └── uav_camera_receiver/
-            ├── __init__.py
-            └── image_decompressor_node.py
-```
-
-```bash
-mkdir -p ~/main_ws/src
-cd ~/main_ws/src
-ros2 pkg create uav_camera_receiver --build-type ament_python \
-  --dependencies rclpy sensor_msgs cv_bridge
-```
+현재 패키지 구성은 [README.md의 "저장소 구조"](README.md#저장소-구조)에 있다.
 
 ## 4. 압축 해제 노드
 
-컬러/뎁스 둘 다 같은 노드 클래스를 파라미터만 바꿔서 두 번 띄운다
-(`uav_ws`의 `camera_health_node`와 동일한 패턴).
+컬러와 뎁스는 같은 노드 클래스를 파라미터만 바꿔 두 번 띄운다. 구현은
+`src/uav_camera_receiver/uav_camera_receiver/image_decompressor_node.py`에 있고,
+아래 정책들이 왜 필요한지는 각각 링크한 기록에 남아 있다.
 
-`uav_camera_receiver/uav_camera_receiver/image_decompressor_node.py`:
+| 정책 | 이유 |
+|---|---|
+| 송신 `header.stamp` 보존 | 메인 PC 시각으로 덮어쓰면 RGB-D 동기화와 TF가 어긋난다 |
+| 중복·역순 stamp 프레임 제거 | Wi-Fi/DDS가 오래된 프레임을 나중에 배달하면 VO가 초기화되지 않는다 ([0708 기록](0708_camera_only_tf_stamp_issue.md)) |
+| 발행 QoS를 RELIABLE로 | `depth_image_proc`와 RTAB-Map이 RELIABLE로 구독하므로 BEST_EFFORT publisher는 아예 연결되지 않는다 |
+| CameraInfo 구독은 BEST_EFFORT | UAV가 BEST_EFFORT로 발행해도 받도록. RELIABLE publisher도 함께 수용된다 |
+| CameraInfo를 이미지 stamp로 복제 재발행 | 정합 노드가 이미지와 같은 stamp의 calibration을 받아야 한다 |
 
-```python
-import cv2
-import numpy as np
-import rclpy
-from cv_bridge import CvBridge
-from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
-from sensor_msgs.msg import CompressedImage, Image
-
-
-class ImageDecompressorNode(Node):
-    def __init__(self):
-        super().__init__("image_decompressor_node")
-
-        self.declare_parameter("input_topic", "/uav/camera/color/image_raw/compressed")
-        self.declare_parameter("output_topic", "/main/uav/camera/color/image_raw")
-        self.declare_parameter("encoding", "bgr8")  # depth는 "16UC1"
-
-        self.encoding = self.get_parameter("encoding").value
-        self.bridge = CvBridge()
-
-        self.publisher = self.create_publisher(
-            Image, self.get_parameter("output_topic").value, 10
-        )
-        self.create_subscription(
-            CompressedImage, self.get_parameter("input_topic").value, self._on_compressed, 10
-        )
-
-    def _on_compressed(self, msg):
-        flag = cv2.IMREAD_UNCHANGED if self.encoding == "16UC1" else cv2.IMREAD_COLOR
-        decoded = cv2.imdecode(np.frombuffer(msg.data, np.uint8), flag)
-        if decoded is None:
-            self.get_logger().warning("Failed to decode compressed frame", throttle_duration_sec=2.0)
-            return
-
-        image = self.bridge.cv2_to_imgmsg(decoded, encoding=self.encoding)
-        image.header = msg.header
-        self.publisher.publish(image)
-
-
-def main(args=None):
-    rclpy.init(args=args)
-    node = ImageDecompressorNode()
-    try:
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == "__main__":
-    main()
-```
-
-`setup.py`의 `entry_points`에 등록:
-
-```python
-entry_points={
-    "console_scripts": [
-        "image_decompressor_node = uav_camera_receiver.image_decompressor_node:main",
-    ],
-},
-```
-
-`package.xml`에 실행 의존성 추가 (`ros2 pkg create --dependencies`로 만들었으면 이미 있음):
-
-```xml
-<exec_depend>rclpy</exec_depend>
-<exec_depend>sensor_msgs</exec_depend>
-<exec_depend>cv_bridge</exec_depend>
-<exec_depend>python3-opencv</exec_depend>
-```
+**문서에 코드를 옮겨 적지 않는다.** 예전에는 이 절에 노드 전문이 붙어 있었는데,
+실제 코드가 위 정책들을 갖추는 동안 사본은 그대로 남아 이미 고친 버그를 되살리는
+안내가 되어 있었다. 동작을 확인할 때는 항상 실제 파일을 볼 것.
 
 ## 5. Launch 파일
 
-`launch/uav_camera_receiver.launch.py`:
+`src/uav_camera_receiver/launch/uav_camera_receiver.launch.py`가 컬러와 뎁스
+디컴프레서를 각각의 토픽·인코딩 파라미터로 함께 띄운다.
 
-```python
-from launch import LaunchDescription
-from launch_ros.actions import Node
-
-
-def generate_launch_description():
-    return LaunchDescription(
-        [
-            Node(
-                package="uav_camera_receiver",
-                executable="image_decompressor_node",
-                name="color_image_decompressor",
-                output="screen",
-                parameters=[
-                    {
-                        "input_topic": "/uav/camera/color/image_raw/compressed",
-                        "output_topic": "/main/uav/camera/color/image_raw",
-                        "encoding": "bgr8",
-                    }
-                ],
-            ),
-            Node(
-                package="uav_camera_receiver",
-                executable="image_decompressor_node",
-                name="depth_image_decompressor",
-                output="screen",
-                parameters=[
-                    {
-                        "input_topic": "/uav/camera/depth/image_rect_raw/compressed",
-                        "output_topic": "/main/uav/camera/depth/image_rect_raw",
-                        "encoding": "16UC1",
-                    }
-                ],
-            ),
-        ]
-    )
+```bash
+ros2 launch uav_camera_receiver uav_camera_receiver.launch.py
 ```
 
-`CameraInfo`는 압축되지 않은 그대로 오므로 굳이 다시 발행할 필요 없이,
-Visual SLAM/ArUco 노드가 `/uav/camera/color/camera_info` /
-`/uav/camera/depth/camera_info`를 직접 구독하면 된다.
+SLAM까지 한 번에 띄울 때는 이 런치가
+[`slam_bringup.launch.py`](MAIN_PC_SLAM_SETUP.md)에 포함되므로 따로 실행하지
+않는다. 이미 실행 중이라면 중복 publisher를 피하기 위해 `decompress:=false`를
+지정한다.
 
 ## 6. 빌드 및 실행
 
-```bash
-cd ~/main_ws
-source /opt/ros/humble/setup.bash
-colcon build --symlink-install
-source install/setup.bash
-
-ros2 launch uav_camera_receiver uav_camera_receiver.launch.py
-```
+빌드 절차는 [README.md의 "저장소 클론 & 빌드"](README.md#2-저장소-클론--빌드)에
+있다.
 
 ## 7. 상태/heartbeat 토픽 구독 (필요할 때)
 
@@ -246,22 +122,26 @@ def on_status(msg: String):
     ok = payload["ok"]
 ```
 
-대상 토픽: `/uav/heartbeat`, `/uav/camera/color/status`, `/uav/camera/depth/status`,
-`/uav/network/status`, `/uav/system/status` — 필드 목록은 README 참고.
+대상 토픽: `/uav/heartbeat`, `/uav/camera/color/status`,
+`/uav/camera/depth/status`, `/uav/network/status`, `/uav/system/status`.
+
+필드 목록은 UAV 쪽 발행 노드가 소유한다. 실제 payload는 다음으로 확인한다.
+
+```bash
+ros2 topic echo /uav/heartbeat --once
+```
 
 ## 8. 수신 확인 체크리스트
 
-```bash
-ros2 topic list                                    # /uav/... 와 /main/uav/... 둘 다 보여야 함
-ros2 topic hz /main/uav/camera/color/image_raw      # 압축 해제된 raw 컬러
-ros2 topic hz /main/uav/camera/depth/image_rect_raw # 압축 해제된 raw 뎁스
-rqt_image_view /main/uav/camera/color/image_raw
-```
+[README.md의 "수신 확인 체크리스트"](README.md#8-수신-확인-체크리스트)를 사용한다.
+`ros2 topic hz`가 끊기거나 색상이 깨져 보일 때의 원인 분석은
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md)에 있다.
 
-## 9. 다음 단계 (참고)
+## 9. 이 문서의 범위
 
-전체 시스템 설계 문서(`/home/ubuntu/UAV_UGV_프로젝트_현황_상세정리.md`) 기준으로,
-`/main/uav/camera/color/image_raw`는 이후 `/main/vslam_node`(Visual SLAM)와
-`/main/aruco_detector`가 구독하는 입력이 된다. 이 가이드의 범위는 UAV 토픽을
-받아서 raw 이미지로 만들어주는 부분까지이고, SLAM/ArUco 노드 자체는 별도 패키지로
-구성하면 된다.
+이 가이드는 UAV 토픽을 받아 raw 이미지로 만들어주는 지점까지를 다룬다. 그
+raw 이미지를 구독하는 쪽은 별도 문서가 소유한다.
+
+- Visual SLAM: [MAIN_PC_SLAM_SETUP.md](MAIN_PC_SLAM_SETUP.md)
+- ArUco 마커: [ARUCO_MARKER_MAPPING.md](ARUCO_MARKER_MAPPING.md)
+- 전체 시스템 설계: [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md)

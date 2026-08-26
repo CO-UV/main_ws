@@ -175,17 +175,46 @@ map → odom → base_link → camera_mount_link
 IMU 중력 방향이 없으므로 RTAB-Map은 바닥을 자동으로 수평 정렬하지 않는다.
 시작 시점의 `base_link` 자세가 map 기준이 된다.
 
-- 처음부터 전체 지도가 일정하게 기울면 카메라 장착 TF 또는 시작 자세 확인
-- 이동할수록 바닥이 휘면 VO roll/pitch 누적과 RGB-D 프레임 공백 확인
-- 구간마다 각도가 갑자기 바뀌면 odometry reset 여부 확인
-- 단일 Depth 평면 자체가 휘면 intrinsics, depth scale, 왜곡 확인
+visual odometry의 roll/pitch 오차가 누적되면 실제로 평평한 바닥도 진행 방향을
+따라 휘어질 수 있고, odometry가 reset되어 새 map ID가 생기면 맵 조각마다 수평
+기준이 달라진다.
+
+증상은 다음과 같이 구분한다.
+
+| 증상 | 우선 확인할 원인 |
+|---|---|
+| 단일 Depth 점군부터 일정하게 기울어짐 | 카메라 장착 TF 또는 시작 자세 |
+| 단일 Depth 점군의 평면 자체가 휘어짐 | Depth intrinsics, depth scale 또는 왜곡 |
+| 시작은 평평하지만 이동할수록 휘어짐 | VO roll/pitch 누적 오차와 RGB-D 처리 공백 |
+| 구간마다 각도가 갑자기 달라짐 | odometry reset과 분리된 map ID |
 
 현재 xacro의 기본 장착 자세는 roll 0°, pitch 90°, yaw 0°다. 실제 장착각을 측정해
-`camera_mount_roll`, `camera_mount_pitch`, `camera_mount_yaw`에 반영해야 한다.
+`camera_mount_roll`, `camera_mount_pitch`, `camera_mount_yaw`에 반영하고, 기체를
+수평으로 둔 상태에서 SLAM을 시작해야 한다.
+
+### 수평을 강제하려면
 
 `Reg/Force3DoF=true`는 z 이동까지 고정하므로 고도가 변하는 UAV에는 적합하지 않다.
-IMU 없이 수평을 강제하려면 등록된 Depth의 바닥 평면 normal을 이용한 별도
-roll/pitch 보정이 필요하며, 현재 파이프라인에는 이 보정 노드가 포함되어 있지 않다.
+
+기체가 항상 수평이라는 제한된 시험에서는 VO 위치의 `x, y, z`와 yaw만 남기는 4DoF
+출력 필터를 쓸 수 있다. 다만 실제 비행체는 이동할 때 roll/pitch가 변하므로 이를
+무조건 0으로 만들면 점군이 왜곡된다. IMU 없이 실제 비행을 지원하려면 등록된
+Depth의 바닥 평면 normal로 roll/pitch를 추정하는 별도 보정 단계가 필요하다.
+
+```text
+RGB-D -> rgbd_odometry (/vo/odom_raw)
+                     + registered Depth 바닥 평면 추정
+                     -> x/y/z/yaw 유지, roll/pitch 보정
+                     -> /vo/odom + odom->base_link TF
+                     -> RTAB-Map
+```
+
+현재 파이프라인에는 이 보정 노드가 포함되어 있지 않다. 대신 매핑이 끝난 뒤
+map_id별로 바닥을 수평화하는 후처리가 있다 —
+[HORIZONTAL_ALIGNMENT_METHOD.md](HORIZONTAL_ALIGNMENT_METHOD.md) 참고.
+
+수평 보정은 VO 추적 실패를 복구하지 않는다. registered Depth의 처리율 저하나 긴
+프레임 공백으로 odometry reset이 반복되면 입력 파이프라인부터 안정화해야 한다.
 
 ## 8. 트러블슈팅
 
