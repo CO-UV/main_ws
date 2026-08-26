@@ -206,6 +206,84 @@ def align_markers(
     }
 
 
+def place_markers_on_direct_export(
+    records: Sequence[Dict], optimization: int
+) -> Dict:
+    """Place markers on a cloud exported straight from the database.
+
+    Used when horizontal alignment is switched off, so there are no per-submap
+    transforms to apply. Which stored pose matches the cloud depends on the
+    pose mode the export used:
+
+    * ``--opt 3`` replays each node's raw odometry pose, the same space the
+      marker's reference pose was recorded in, so the marker needs no
+      transform at all. Submaps from different map IDs overlap in this view,
+      and the marker overlaps with them the same way -- it stays consistent
+      with the cloud actually on screen.
+    * ``--opt 0/1/2`` replay graph-optimized poses. The matching record is the
+      map-frame pose, but that was a snapshot taken when the marker was
+      confirmed; loop closures after that moved the graph underneath it, so it
+      is an approximation and is labelled as one.
+    """
+    raw_odometry = int(optimization) == 3
+    markers: List[Dict] = []
+    unaligned: List[Dict] = []
+    for record in records:
+        if raw_odometry:
+            source = record.get("reference_pose")
+            frame = record.get("reference_frame")
+            accuracy = "exact: same pose space as the exported cloud"
+        else:
+            source = record.get("map_frame")
+            frame = (source or {}).get("frame_id")
+            accuracy = (
+                "approximate: map-frame snapshot from confirmation time, not "
+                "re-optimized with the graph"
+            )
+        if not source:
+            unaligned.append(
+                {
+                    **record,
+                    "reason": (
+                        "no map-frame pose was recorded, so the marker cannot "
+                        "be placed on a graph-optimized cloud; export with raw "
+                        "odometry poses (--optimization 3) instead"
+                        if not raw_odometry
+                        else "record has no reference_pose"
+                    ),
+                }
+            )
+            continue
+        markers.append(
+            {
+                "marker_id": record["marker_id"],
+                "role": record.get("role", "unknown"),
+                "detector": record.get("detector"),
+                "confirmed_at": record.get("confirmed_at"),
+                "held_seconds": record.get("held_seconds"),
+                "sample_count": record.get("sample_count"),
+                "position_spread_m": record.get("position_spread_m"),
+                "marker_length_m": record.get("marker_length_m"),
+                "source_frame": frame,
+                "source_position_m": source["position_m"],
+                "accuracy": accuracy,
+                "aligned_position_m": [float(v) for v in source["position_m"]],
+                "aligned_orientation_xyzw": [
+                    float(v) for v in source["orientation_xyzw"]
+                ],
+            }
+        )
+    return {
+        "format": "ArUco markers placed on a directly exported cloud",
+        "algorithm_version": ALGORITHM_VERSION,
+        "optimization": int(optimization),
+        "transform_formula": "aligned_xyz = source_xyz (no submap transform)",
+        "marker_count": len(markers),
+        "markers": markers,
+        "unaligned": unaligned,
+    }
+
+
 def marker_log_candidates(database: Path) -> List[Path]:
     """Where a run's marker log may sit, newest naming convention first."""
     parent = Path(database).resolve().parent
@@ -219,36 +297,31 @@ def find_marker_log(database: Path) -> Optional[Path]:
     return None
 
 
-def build_marker_overlay(
-    database: Path, metadata: Dict, output_dir: Path
-) -> Optional[Tuple[Path, Dict]]:
-    """Write the aligned marker file next to the aligned cloud.
-
-    Returns None when the run recorded no markers, which is normal for a SLAM
-    session flown without any.
-    """
+def load_marker_records(database: Path) -> List[Dict]:
+    """Read the run's confirmed markers, newest confirmation per marker ID."""
     # Imported here so the GUI package does not hard-depend on uav_aruco just
     # to open a map folder that has no markers.
     from uav_aruco.marker_log import latest_per_marker, read_records
 
     log_path = find_marker_log(database)
     if log_path is None:
-        return None
-    records = latest_per_marker(read_records(log_path))
-    if not records:
-        return None
+        return []
+    return latest_per_marker(read_records(log_path))
 
-    result = align_markers(records, database, metadata)
+
+def _write_overlay(
+    result: Dict, log_path: Path, output_dir: Path, filename: str, description: str
+) -> Tuple[Path, Dict]:
     result["marker_log"] = str(log_path)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = output_dir / "aligned_markers.json"
+    output_path = output_dir / filename
     temporary = output_dir / f".{output_path.name}.tmp"
     temporary.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     os.replace(temporary, output_path)
 
     print(
-        f"Aligned {result['marker_count']} marker(s) onto the levelled map"
+        f"Placed {result['marker_count']} ArUco marker(s) {description}"
         + (
             f"; {len(result['unaligned'])} could not be placed"
             if result["unaligned"]
@@ -263,3 +336,39 @@ def build_marker_overlay(
             flush=True,
         )
     return output_path, result
+
+
+def build_marker_overlay(
+    database: Path, metadata: Dict, output_dir: Path
+) -> Optional[Tuple[Path, Dict]]:
+    """Write the aligned marker file next to the aligned cloud.
+
+    Returns None when the run recorded no markers, which is normal for a SLAM
+    session flown without any.
+    """
+    records = load_marker_records(database)
+    if not records:
+        return None
+    return _write_overlay(
+        align_markers(records, database, metadata),
+        find_marker_log(database),
+        output_dir,
+        "aligned_markers.json",
+        "onto the levelled map",
+    )
+
+
+def build_direct_marker_overlay(
+    database: Path, optimization: int, output_dir: Path
+) -> Optional[Tuple[Path, Dict]]:
+    """Write the marker file for a cloud exported without horizontal alignment."""
+    records = load_marker_records(database)
+    if not records:
+        return None
+    return _write_overlay(
+        place_markers_on_direct_export(records, optimization),
+        find_marker_log(database),
+        output_dir,
+        f"markers_opt{int(optimization)}.json",
+        f"onto the cloud exported with --opt {int(optimization)}",
+    )

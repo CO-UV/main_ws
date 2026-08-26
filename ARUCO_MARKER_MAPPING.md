@@ -133,9 +133,16 @@ Aligned 0 marker(s) onto the levelled map; 1 could not be placed
 
 ## 6. RViz 표시
 
-**전체 맵 RViz**, **2.5D 맵 RViz**, **UGV Nav2 경로** 세 화면 모두 Displays
-패널에 `Confirmed ArUco Markers` 항목이 있다. 정합된 맵 위에 역할별 색상으로
-표시된다.
+네 화면 모두 Displays 패널에 마커 항목이 있다.
+
+| 화면 | 토픽 | 표시되는 것 |
+|---|---|---|
+| SLAM 실행 중 RViz | `/main/aruco/markers` | 방금 확정된 마커 (map frame 스냅샷) |
+| 전체 맵 RViz | 뷰어 전용 토픽 | 맵과 함께 배치된 마커 |
+| 2.5D 맵 RViz | 뷰어 전용 토픽 | 맵과 함께 배치된 마커 |
+| UGV Nav2 경로 | 뷰어 전용 토픽 | 맵과 함께 배치된 마커 |
+
+역할별 색상으로 표시된다.
 
 - 파랑: `ugv`
 - 빨강: `survivor`
@@ -143,6 +150,23 @@ Aligned 0 marker(s) onto the levelled map; 1 could not be placed
 
 Nav2 경로 화면에서는 마커가 직접 보이므로, 예전처럼 RGB 점군에서 마커 위치를
 눈으로 찾을 필요 없이 마커 옆 흰색 셀을 목표로 지정하면 된다.
+
+### 자동 수평 정합을 껐을 때
+
+전체 맵 RViz에서 자동 수평 정합을 끄면 서브맵별 변환이 없으므로 마커는 그
+내보내기가 쓴 pose 공간에 그대로 놓인다.
+
+| Pose 방식 | 쓰이는 좌표 | 정확도 |
+|---|---|---|
+| 원시 Odometry pose (`--opt 3`) | `reference_pose` | 정확. 점군과 같은 공간이다 |
+| 그래프 최적화 (`--opt 0/1/2`) | `map_frame` 스냅샷 | 근사. 확정 시점 이후의 loop closure는 반영되지 않는다 |
+
+최적화 pose로 내보내는데 `map_frame`이 없는 마커(확정 당시 RTAB-Map이 아직
+`map -> odom`을 발행하지 않은 경우)는 배치하지 않고 이유를 남긴다. 이때는 원시
+Odometry pose로 내보내면 된다.
+
+정합을 켠 경우가 맵과 마커가 모두 수평화되어 가장 정확하므로, 특별한 이유가
+없으면 켜 둔 상태로 본다.
 
 ## 7. 저장 형식
 

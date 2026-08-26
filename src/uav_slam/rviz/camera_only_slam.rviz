@@ -86,6 +86,16 @@ Visualization Manager:
         Value: /map
         Durability Policy: Transient Local
         Reliability Policy: Reliable
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Confirmed ArUco markers
+      Enabled: true
+      Namespaces:
+        {}
+      Topic:
+        Value: /main/aruco/markers
+        Depth: 5
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
   Tools:
     - Class: rviz_default_plugins/Interact
     - Class: rviz_default_plugins/MoveCamera

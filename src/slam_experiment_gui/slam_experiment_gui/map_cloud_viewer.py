@@ -22,7 +22,7 @@ from std_msgs.msg import Header
 
 from .elevation_map import build_2p5d_map, build_nav2_map, output_directory_name
 from .horizontal_alignment import build_horizontal_cloud
-from .marker_map import build_marker_overlay
+from .marker_map import build_direct_marker_overlay, build_marker_overlay
 
 
 RVIZ_CLOUD_TOPIC = "/rtabmap_db/cloud_all"
@@ -511,6 +511,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 ),
                 check=True,
             )
+        # Without alignment there are no submap transforms, but the markers
+        # still belong on screen: place them in whichever pose space this
+        # export used.
+        overlay = build_direct_marker_overlay(
+            database, args.optimization, output_dir
+        )
+        if overlay is not None:
+            markers = overlay[1]["markers"]
 
     rclpy.init()
     if args.nav2_plan:

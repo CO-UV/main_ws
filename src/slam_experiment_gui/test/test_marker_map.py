@@ -8,6 +8,7 @@ import pytest
 from slam_experiment_gui.marker_map import (
     align_markers,
     node_stamps,
+    place_markers_on_direct_export,
     resolve_submap,
     submap_transforms,
 )
@@ -211,3 +212,70 @@ def test_roles_and_provenance_survive_alignment(database):
     assert marker["source_frame"] == "odom"
     assert marker["source_position_m"] == [1.0, 0.0, 0.0]
     assert result["transform_formula"].startswith("aligned_xyz =")
+
+
+# -- placement without horizontal alignment --------------------------------
+
+
+def marker_record_with_map_frame(**kwargs):
+    record = marker_record(**kwargs)
+    record["map_frame"] = {
+        "frame_id": "map",
+        "note": "graph-optimized pose, for live display only",
+        "position_m": [7.0, 8.0, 9.0],
+        "orientation_xyzw": [0.0, 0.0, 0.0, 1.0],
+    }
+    return record
+
+
+def test_raw_odometry_export_places_the_marker_untransformed():
+    # --opt 3 replays raw odometry poses, the space the marker was stored in.
+    result = place_markers_on_direct_export(
+        [marker_record_with_map_frame(position=(1.5, -2.0, 0.5))], optimization=3
+    )
+    marker = result["markers"][0]
+    assert marker["aligned_position_m"] == pytest.approx([1.5, -2.0, 0.5])
+    assert marker["source_frame"] == "odom"
+    assert marker["accuracy"].startswith("exact")
+
+
+@pytest.mark.parametrize("optimization", [0, 1, 2])
+def test_optimized_export_uses_the_map_frame_snapshot(optimization):
+    result = place_markers_on_direct_export(
+        [marker_record_with_map_frame()], optimization=optimization
+    )
+    marker = result["markers"][0]
+    assert marker["aligned_position_m"] == pytest.approx([7.0, 8.0, 9.0])
+    assert marker["source_frame"] == "map"
+    assert marker["accuracy"].startswith("approximate")
+
+
+def test_optimized_export_cannot_place_a_marker_without_a_map_pose():
+    # RTAB-Map had not published map -> odom when this marker was confirmed.
+    result = place_markers_on_direct_export([marker_record()], optimization=0)
+    assert result["markers"] == []
+    assert "--optimization 3" in result["unaligned"][0]["reason"]
+
+
+def test_raw_odometry_export_still_needs_a_reference_pose():
+    record = marker_record()
+    del record["reference_pose"]
+    result = place_markers_on_direct_export([record], optimization=3)
+    assert result["markers"] == []
+    assert result["unaligned"][0]["reason"] == "record has no reference_pose"
+
+
+def test_direct_placement_keeps_the_fields_the_rviz_overlay_needs():
+    result = place_markers_on_direct_export(
+        [marker_record_with_map_frame(role="ugv")], optimization=3
+    )
+    marker = result["markers"][0]
+    for key in (
+        "marker_id",
+        "role",
+        "marker_length_m",
+        "aligned_position_m",
+        "aligned_orientation_xyzw",
+    ):
+        assert key in marker
+    assert result["transform_formula"].endswith("(no submap transform)")
