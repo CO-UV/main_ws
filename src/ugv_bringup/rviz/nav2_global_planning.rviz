@@ -39,7 +39,7 @@ Visualization Manager:
       Color Scheme: costmap
       Draw Behind: false
       Enabled: true
-      Name: Obstacle Padding
+      Name: Obstacle Padding (0.50 m)
       Topic:
         Depth: 1
         Durability Policy: Transient Local

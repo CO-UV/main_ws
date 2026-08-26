@@ -11,7 +11,6 @@ from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from nav2_common.launch import RewrittenYaml
 
 
 def generate_launch_description():
@@ -20,13 +19,7 @@ def generate_launch_description():
     default_rviz = os.path.join(share, 'rviz', 'nav2_global_planning.rviz')
 
     map_yaml = LaunchConfiguration('map')
-    # robot_radius lives inside the costmap's own parameter namespace, so it
-    # can only be overridden by rewriting the file the servers read.
-    params_file = RewrittenYaml(
-        source_file=LaunchConfiguration('params_file'),
-        param_rewrites={'robot_radius': LaunchConfiguration('robot_radius')},
-        convert_types=True,
-    )
+    params_file = LaunchConfiguration('params_file')
     use_sim_time = LaunchConfiguration('use_sim_time')
     launch_rviz = LaunchConfiguration('launch_rviz')
     cloud_topic = LaunchConfiguration('cloud_topic')
@@ -52,13 +45,6 @@ def generate_launch_description():
             description='Absolute path to the generated Nav2 map YAML',
         ),
         DeclareLaunchArgument('params_file', default_value=default_params),
-        DeclareLaunchArgument(
-            'robot_radius',
-            default_value='0.16',
-            description='Inscribed radius used for the untraversable band '
-            'around obstacles. Raise to the circumscribed radius (0.22) for a '
-            'circular chassis.',
-        ),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('launch_rviz', default_value='true'),
         DeclareLaunchArgument(

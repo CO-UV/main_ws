@@ -146,15 +146,3 @@ def test_each_viewer_gets_its_own_marker_topic(tmp_path):
     first = viewer_topic(tmp_path / "a" / "rtabmap.db", process_id=1)
     second = viewer_topic(tmp_path / "b" / "rtabmap.db", process_id=2)
     assert marker_topic(first) != marker_topic(second)
-
-
-def test_nav2_command_leaves_the_planner_radius_alone_by_default(tmp_path):
-    command = nav2_launch_command(tmp_path / "nav2_map.yaml", "/topic")
-    assert not any(item.startswith("robot_radius:=") for item in command)
-
-
-def test_nav2_command_forwards_an_explicit_planner_radius(tmp_path):
-    command = nav2_launch_command(
-        tmp_path / "nav2_map.yaml", "/topic", robot_radius=0.16
-    )
-    assert "robot_radius:=0.160" in command

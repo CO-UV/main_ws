@@ -34,9 +34,9 @@ RViz 표시는 다음 의미다.
 - RGB 점군: 지형을 사람이 식별하기 위한 원본 색상 기준면
 - 파랑/빨강 사각형과 라벨: SLAM 중 확정된 ArUco 마커(`ugv` / `survivor`).
   맵과 동일한 수평 정합 변환을 받은 위치다 — [ARUCO_MARKER_MAPPING.md](ARUCO_MARKER_MAPPING.md) 참고
-- 하늘색/반투명 색상: 장애물 주변 통행 금지 구역과 그 바깥의 비용 기울기
+- 반투명 costmap 색상: 검정 장애물에서 0.50 m까지 적용되는 inflation 비용
 
-RViz Displays 패널의 **Obstacle Padding** 항목으로 패딩 표시만 따로
+RViz Displays 패널의 **Obstacle Padding (0.50 m)** 항목으로 패딩 표시만 따로
 켜고 끌 수 있다. 이 레이어는 원본 PGM을 변경한 결과가 아니라 Nav2 global
 costmap이 차량 반경과 inflation 설정을 적용해 실시간 발행한 지도다.
 
@@ -53,73 +53,8 @@ costmap이 차량 반경과 inflation 설정을 적용해 실시간 발행한 �
 - 8방향 연결 장애물 성분이 2셀 미만이면 단발성 노이즈로 제거
 
 현재 맵에는 RTAB-Map 누적 높이 휨이 있으므로 완만한 전역 높이 변화는 장애물로
-분류하지 않는다. 차량 반경 0.22 m와 inflation 반경 0.25 m는 정적 맵을 만드는
+분류하지 않는다. 차량 반경 0.22 m와 inflation 반경 0.50 m는 정적 맵을 만드는
 단계가 아니라 Nav2 global costmap에서 적용한다.
-
-## 패딩 두 가지는 서로 다른 파라미터다
-
-RViz에서 보이는 두 종류의 여유 공간은 만드는 곳이 다르다.
-
-| 무엇 | 어디서 | 화면 색 | 비용 |
-|---|---|---|---|
-| **장애물 주변** 통행 금지 | Nav2 `robot_radius` | 하늘색 | 장애물 하나당 반경만큼 |
-| **맵 경계** 통행 금지 | 정적 맵 `boundary_margin` | 회색(미지) | 딱 그 폭만큼 |
-
-따라서 하나를 늘리면서 다른 하나를 줄일 수 있다.
-
-### 장애물 패딩 — 내접 반경을 쓴다
-
-NavFn은 비용 **INSCRIBED(253) 이상인 셀을 통과 불가**로 취급하고, 그 밴드 폭은
-`inflation_radius`가 아니라 **inflation layer가 쓰는 내접 반경**이 정한다.
-`inflation_radius`는 그 바깥의 소프트 비용 기울기만 정하며 경로 가능 여부를
-바꾸지 않는다.
-
-`robot_radius`에 **외접 반경**(중심에서 가장 먼 지점까지)을 넣으면 사각형 차체를
-자기 대각선 크기의 원으로 취급하게 되어, 모든 장애물이 필요보다 약 40% 크게
-부풀려진다. 대각 반경 0.22 m인 정사각 차체의 내접 반경은 0.22/√2 = 0.156 m다.
-
-```bash
-# 차체가 실제로 원형이면 외접=내접이므로 되돌린다
-ros2 launch ugv_bringup ugv_nav2_planning.launch.py map:=... robot_radius:=0.22
-ros2 run slam_experiment_gui slam_map_viewer MAP/rtabmap.db --nav2-plan --robot-radius 0.22
-```
-
-정확한 차체 외곽선을 알면 `global_planner.yaml`의 `footprint`에 넣는 편이 낫다.
-Nav2가 내접·외접 반경을 스스로 계산한다.
-
-### 맵 경계 패딩 — 미지 영역으로 되돌린다
-
-경계 안쪽 `boundary_margin`(기본 0.25 m)에서 planner를 멈춘다. 이 띠는
-**장애물이 아니라 미지 영역으로 되돌린다.**
-
-장애물로 표시하면 맵 둘레 전체가 각각 내접 반경만큼 하늘색을 뿜어, 요청한 폭에
-더해 반경만큼을 또 잃는다. 미지 셀은 inflation을 만들지 않고
-`allow_unknown: false`가 진입을 막으므로 **딱 요청한 만큼만** 잃는다.
-
-2.0 × 3.4 m 실측 맵 기준:
-
-| 경계 처리 | robot_radius | 주행 가능 | 하늘색 |
-|---|---:|---:|---:|
-| 장애물로 표시 (초기 구현) | 0.22 | 477 | 1059 |
-| 미지 0.10 m | 0.22 | 784 | 386 |
-| **미지 0.25 m (기본)** | **0.16** | **504** | **215** |
-| 미지 0.10 m | 0.16 | 930 | 240 |
-
-절충점은 차량 중심이 경계에서 `boundary_margin`만큼 안쪽에 멈춘다는 것이다.
-차체 반경보다 작게 두면 몸체 일부가 마지막 구간을 넘어간다. 그 지면은 "없는" 게
-아니라 "관측되지 않은" 것이므로 판단의 문제다.
-
-**격자 테두리와 연결된 미지 영역만** 맵의 끝으로 본다. 바닥 한가운데 가림으로
-생긴 미지 구멍은 관측 공백이지 경계가 아니므로 막지 않는다.
-
-### 그래도 좁으면
-
-남은 하늘색은 전부 내부 장애물에서 나온다. 이 맵에는 15~20 cm짜리 4개가 있고
-가장 높은 셀이 바닥보다 41 cm 높으므로 실제 물체로 보인다. 노이즈로 판단되면
-`--min-obstacle-cells`를 올려 거를 수 있지만 실제 장애물까지 지울 수 있다.
-
-근본적으로는 이 맵이 2.0 × 3.4 m로 작은 것이 문제이고, 원인은 SLAM이 자주 끊겨
-맵이 조각난 데 있다.
 
 출력은 각 맵 폴더 아래 다음 위치에 캐시된다.
 
@@ -149,13 +84,8 @@ ros2 run slam_experiment_gui slam_map_viewer MAP/rtabmap.db \
   --nav2-plan \
   --max-step-height 0.30 \
   --max-roughness 0.50 \
-  --min-obstacle-cells 2 \
-  --boundary-margin 0.25 \
-  --robot-radius 0.16
+  --min-obstacle-cells 2
 ```
-
-`--robot-radius`는 Nav2 쪽 설정을 덮어쓴다. 영구히 바꾸려면
-`src/ugv_bringup/config/global_planner.yaml`을 수정한다.
 
 ## ROS 인터페이스
 
