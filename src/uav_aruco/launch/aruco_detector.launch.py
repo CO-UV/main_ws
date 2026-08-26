@@ -75,6 +75,37 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument("map_frame", default_value="map"),
         DeclareLaunchArgument(
+            "odom_topic",
+            default_value="/vo/odom",
+            description="Odometry RTAB-Map consumes; markers are anchored to it.",
+        ),
+        DeclareLaunchArgument(
+            "odom_source",
+            default_value="topic",
+            description="'topic' anchors markers on odom_topic (the pose "
+            "RTAB-Map records); 'tf' reverts to a transform lookup, which "
+            "another publisher of the odometry child frame can take over.",
+        ),
+        DeclareLaunchArgument("odom_child_frame", default_value="base_link"),
+        DeclareLaunchArgument(
+            "max_odom_gap_seconds",
+            default_value="0.2",
+            description="Largest odometry gap a sighting may be interpolated "
+            "across; wider gaps drop the sighting instead of guessing.",
+        ),
+        DeclareLaunchArgument(
+            "tf_cross_check_m",
+            default_value="0.05",
+            description="Report when TF and the odometry topic disagree by more "
+            "than this; 0 disables.",
+        ),
+        DeclareLaunchArgument(
+            "max_position_spread_m",
+            default_value="0.20",
+            description="Refuse a confirmation whose samples scatter more than "
+            "this; 0 disables.",
+        ),
+        DeclareLaunchArgument(
             "hold_seconds",
             default_value="3.0",
             description="Continuous detection required before a marker counts.",
@@ -117,6 +148,12 @@ def generate_launch_description():
                 "far_m": _float("far_m"),
                 "reference_frame": LaunchConfiguration("reference_frame"),
                 "map_frame": LaunchConfiguration("map_frame"),
+                "odom_topic": LaunchConfiguration("odom_topic"),
+                "odom_source": LaunchConfiguration("odom_source"),
+                "odom_child_frame": LaunchConfiguration("odom_child_frame"),
+                "max_odom_gap_seconds": _float("max_odom_gap_seconds"),
+                "tf_cross_check_m": _float("tf_cross_check_m"),
+                "max_position_spread_m": _float("max_position_spread_m"),
                 "hold_seconds": _float("hold_seconds"),
                 "max_gap_seconds": _float("max_gap_seconds"),
                 "min_samples": _int("min_samples"),

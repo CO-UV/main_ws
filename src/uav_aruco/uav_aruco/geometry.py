@@ -78,6 +78,26 @@ def quaternion_from_matrix(matrix) -> np.ndarray:
     return normalize(np.array([x, y, z, w]))
 
 
+def slerp(left, right, ratio: float) -> np.ndarray:
+    """Interpolate between two orientations along the shortest arc."""
+    start = normalize(left)
+    end = normalize(right)
+    dot = float(np.dot(start, end))
+    if dot < 0.0:
+        # q and -q are the same rotation; flip so the arc is the short one.
+        end = -end
+        dot = -dot
+    if dot > 0.9995:
+        # Nearly parallel: slerp is numerically unstable, and a straight line
+        # between them is indistinguishable at this separation.
+        return normalize(start + (end - start) * float(ratio))
+    theta = np.arccos(np.clip(dot, -1.0, 1.0))
+    sin_theta = np.sin(theta)
+    a = np.sin((1.0 - ratio) * theta) / sin_theta
+    b = np.sin(ratio * theta) / sin_theta
+    return normalize(a * start + b * end)
+
+
 def compose(parent_translation, parent_rotation, child_translation, child_rotation):
     """Chain parent_from_mid with mid_from_child into parent_from_child."""
     translation = np.asarray(parent_translation, dtype=np.float64).reshape(3) + rotate(

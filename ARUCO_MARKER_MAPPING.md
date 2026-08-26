@@ -33,6 +33,30 @@ odometry가 reset되면 odom이 identity로 돌아가고 RTAB-Map은 map_id를 �
 `map` 프레임 pose도 함께 기록하지만 이는 실시간 표시용 참고값이고, 후처리에는
 쓰지 않는다. 레코드의 `map_frame.note`에도 같은 경고가 들어 있다.
 
+### odom pose는 TF가 아니라 odometry 토픽에서 읽는다
+
+RTAB-Map은 `Node.pose`를 **odometry 토픽**(`/vo/odom`)에서 받아 적는다. TF에서
+읽지 않는다. 같은 pose를 TF에서 따로 읽으면 같은 값에 도달하는 **두 번째 경로**가
+생기고, 두 경로는 어긋날 수 있다.
+
+실제로 어긋났다. `base_link`에 대한 transform을 발행하는 다른 노드가 하나라도
+있으면 (예: 예전 UGV 실행에서 남은 `map -> base_link` 브로드캐스터) tf2는 그
+프레임의 부모를 조용히 갈아끼운다. 조회는 **예외 없이 성공**하고, 다만 결과에서
+odometry 성분이 사라진다. 그러면 마커는 카메라 아래가 아니라 **odom 원점 아래**에
+찍힌다. 2026-08-26 비행 두 건이 이 증상으로 마커를 1.7~2.2 m 밀린 곳에 기록했다
+(`maps/cshcool_aurco_test01`, `test02`).
+
+그래서 anchor는 두 조각으로 나눠 만든다:
+
+| 조각 | 출처 | 이유 |
+|---|---|---|
+| `odom -> base_link` | odometry 토픽 | 지도가 실제로 만들어진 pose 그 자체 |
+| `base_link -> 컬러 optical` | TF (`/tf_static`) | robot_state_publisher가 한 번만 발행하는 고정 장착값 |
+
+두 값이 어긋나면 `tf_cross_check_m`(기본 0.05 m) 초과 시 오류 로그로 알린다.
+마커는 토픽 값을 쓰므로 그대로 맞지만, **TF를 읽는 다른 모든 것(RViz 포함)은
+틀린 상태**라는 뜻이므로 원인을 찾아야 한다.
+
 ## 3. 3초 연속 검출 확정
 
 한 프레임의 탐지는 신뢰하지 않는다. `hold_seconds`(기본 3.0초) 동안 **연속으로**
@@ -74,6 +98,20 @@ ros2 launch uav_slam slam_bringup.launch.py aruco:=false      # 끄기
 | `allowed_ids` | `-1` | ID 화이트리스트, -1은 전부 |
 | `marker_hold_seconds` | `3.0` | 확정에 필요한 연속 검출 시간 |
 | `marker_log_path` | (자동) | 비우면 `database_path` 옆에 `aruco_markers.jsonl` |
+
+`aruco_detector.launch.py`를 직접 띄울 때 쓸 수 있는 anchor 관련 인자:
+
+| 인자 | 기본값 | 의미 |
+|---|---:|---|
+| `odom_topic` | `/vo/odom` | 마커를 얹을 odometry. RTAB-Map이 쓰는 것과 같아야 한다 |
+| `odom_source` | `topic` | `tf`로 바꾸면 예전의 TF 조회 방식. 위 경고 참고 |
+| `max_odom_gap_seconds` | `0.2` | 이보다 넓은 odometry 공백은 보간하지 않고 sighting을 버린다 |
+| `tf_cross_check_m` | `0.05` | TF와 토픽이 이만큼 어긋나면 오류 로그. 0이면 끔 |
+| `max_position_spread_m` | `0.20` | 표본이 이보다 흩어진 확정은 기록하지 않는다. 0이면 끔 |
+
+`max_position_spread_m`은 "오래 보였다"와 "잘 쟀다"를 구분한다. 3초를 채워도
+43개 표본이 30 cm씩 흩어져 있으면 그건 위치를 특정한 게 아니므로, 중앙값을
+확정값처럼 파일에 남기지 않고 거부한다.
 
 `marker_length`는 인쇄한 마커의 바깥 검은 테두리를 실측해서 넣어야 한다. 값이
 틀리면 PnP 거리가 정확히 그 비율만큼 틀어진다.
@@ -232,7 +270,10 @@ class MarkerDetector:
 | 마커는 그려지는데 거리가 안 나옴 | CameraInfo 수신 여부. HUD에 `waiting camera_info` 표시 |
 | PnP 거리와 depth 거리가 크게 다름 | `marker_length` 실측값, depth registration |
 | 확정이 안 됨 | HUD의 `hold x/3.0s`. 공백이 `max_gap_seconds`를 넘는지 |
-| `No odom -> ... transform` 경고 | visual odometry가 살아 있는지. VO가 죽으면 마커를 배치할 수 없다 |
+| `No odom pose from the ...` 경고 | visual odometry가 살아 있는지. VO가 죽으면 마커를 배치할 수 없다 |
+| `TF disagrees with the odometry topic` 오류 | `base_link` transform을 발행하는 다른 노드. `ros2 node list`로 UGV 잔여 노드 확인 |
+| 마커가 RViz에서 odom 원점 근처 바닥에 찍힘 | 위와 같은 원인. 2절 참고 |
+| `samples scatter ... not recorded` 경고 | `marker_length` 실측값, odometry 품질. 값 자체가 못 믿을 수준이라는 뜻 |
 | HUD에 `tf pending`이 계속 쌓임 | VO 처리 지연. 큐가 밀리는 중 |
 | 확정은 되는데 `map_frame`이 null | RTAB-Map이 아직 `map -> odom`을 발행하지 않음 |
 | `unplaced: map_id ... excluded` | 해당 구간 노드 수 부족. 5절 참고 |

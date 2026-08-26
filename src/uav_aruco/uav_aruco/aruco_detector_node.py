@@ -15,16 +15,20 @@ both onto a debug image:
     check on the PnP range.
 
 A single sighting is never recorded. Each sighting is transformed into the
-odometry frame via TF and fed to a tracker that only accepts a marker once it
-has been seen continuously for `hold_seconds` (3 s by default). Confirmed
-markers are appended to `marker_log_path` for the post-processing step that
-places them on the finished map.
+odometry frame and fed to a tracker that only accepts a marker once it has been
+seen continuously for `hold_seconds` (3 s by default). Confirmed markers are
+appended to `marker_log_path` for the post-processing step that places them on
+the finished map.
 
 Why the odometry frame is the stored one: RTAB-Map's cloud export uses raw
 odometry poses, so a marker in the odom frame lives in the same space as the
 exported submap and survives horizontal alignment by that submap's own
 transform. The graph-optimized map-frame pose is stored alongside it, but only
 for reference -- see marker_log.py.
+
+That pose is read from the odometry *topic*, the same source RTAB-Map writes
+into Node.pose, and not from TF -- see odom_source.py for why the two are not
+interchangeable.
 
 Outputs:
   /main/aruco/debug_image   sensor_msgs/Image (bgr8) -- annotated view
@@ -41,6 +45,7 @@ import numpy as np
 import rclpy
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseArray
+from nav_msgs.msg import Odometry
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
@@ -52,6 +57,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from . import geometry, marker_log
 from .confirmation import ConfirmationTracker, Sighting
+from .odom_source import PoseHistory
 from .detection import (
     OpenCvArucoDetector,
     is_allowed,
@@ -134,6 +140,23 @@ class ArucoDetectorNode(Node):
         self.declare_parameter("reference_frame", "odom")
         self.declare_parameter("map_frame", "map")
 
+        # Where the reference-frame pose comes from. "topic" reads the same
+        # odometry messages RTAB-Map records as Node.pose; "tf" reverts to the
+        # transform lookup, which any other publisher of a base_link transform
+        # can silently take over. See odom_source.py.
+        self.declare_parameter("odom_topic", "/vo/odom")
+        self.declare_parameter("odom_source", "topic")
+        self.declare_parameter("odom_child_frame", "base_link")
+        self.declare_parameter("max_odom_gap_seconds", 0.2)
+        # Report when the topic pose and the TF pose disagree by more than this
+        # (metres); 0 disables. A non-zero report means something else is
+        # publishing a transform for the odometry child frame.
+        self.declare_parameter("tf_cross_check_m", 0.05)
+        # A confirmation whose samples scatter more than this is not a marker
+        # position, it is noise, so it is refused rather than written to the
+        # log. 0 disables the check.
+        self.declare_parameter("max_position_spread_m", 0.20)
+
         # Confirmation policy.
         self.declare_parameter("hold_seconds", 3.0)
         self.declare_parameter("max_gap_seconds", 0.5)
@@ -153,6 +176,13 @@ class ArucoDetectorNode(Node):
         self.reference_frame = str(self.get_parameter("reference_frame").value)
         self.map_frame = str(self.get_parameter("map_frame").value)
         self.tf_timeout = float(self.get_parameter("tf_timeout_seconds").value)
+        self.odom_from_topic = (
+            str(self.get_parameter("odom_source").value).strip().lower() == "topic"
+        )
+        self.odom_child_frame = str(self.get_parameter("odom_child_frame").value)
+        self.max_odom_gap = float(self.get_parameter("max_odom_gap_seconds").value)
+        self.cross_check_m = float(self.get_parameter("tf_cross_check_m").value)
+        self.max_spread_m = float(self.get_parameter("max_position_spread_m").value)
 
         log_path = str(self.get_parameter("marker_log_path").value).strip()
         self.marker_log_path = Path(log_path).expanduser() if log_path else None
@@ -164,6 +194,9 @@ class ArucoDetectorNode(Node):
         self._pending = []
         self._confirmed = []
         self._dropped_for_tf = 0
+        self._rejected_for_spread = 0
+        self.odom_history = PoseHistory()
+        self._odom_frames_checked = False
 
         dictionary = str(self.get_parameter("dictionary").value)
         self.detector = OpenCvArucoDetector(dictionary)
@@ -211,6 +244,13 @@ class ArucoDetectorNode(Node):
         self.create_subscription(
             Image, self.get_parameter("image_topic").value, self._on_image, sensor_qos
         )
+        if self.odom_from_topic:
+            self.create_subscription(
+                Odometry,
+                self.get_parameter("odom_topic").value,
+                self._on_odom,
+                sensor_qos,
+            )
         self.create_timer(0.05, self._resolve_pending)
         self.create_timer(1.0, self._publish_markers)
 
@@ -226,6 +266,17 @@ class ArucoDetectorNode(Node):
             f"{self.tracker.min_samples} samples); storing poses in "
             f"'{self.reference_frame}'"
         )
+        if self.odom_from_topic:
+            self.get_logger().info(
+                f"Anchoring markers on {self.get_parameter('odom_topic').value} "
+                f"(the pose RTAB-Map records), not on TF"
+            )
+        else:
+            self.get_logger().warning(
+                f"odom_source=tf: the '{self.reference_frame}' pose comes from a "
+                f"transform lookup. Any other node publishing a transform for "
+                f"'{self.odom_child_frame}' will silently displace every marker."
+            )
         if self.marker_log_path is None:
             self.get_logger().warning(
                 "marker_log_path is empty: confirmed markers will be reported "
@@ -258,6 +309,41 @@ class ArucoDetectorNode(Node):
             return
         # 16UC1 = millimetres (RealSense), 32FC1 = metres.
         self.latest_depth = (depth, depth.dtype == np.uint16)
+
+    def _on_odom(self, msg):
+        if not self._odom_frames_checked:
+            self._odom_frames_checked = True
+            self._check_odom_frames(msg)
+        self.odom_history.add(
+            msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
+            (
+                msg.pose.pose.position.x,
+                msg.pose.pose.position.y,
+                msg.pose.pose.position.z,
+            ),
+            (
+                msg.pose.pose.orientation.x,
+                msg.pose.pose.orientation.y,
+                msg.pose.pose.orientation.z,
+                msg.pose.pose.orientation.w,
+            ),
+        )
+
+    def _check_odom_frames(self, msg):
+        """Fail loudly on a mismatch instead of storing markers in a frame that
+        is not the one the map is built in."""
+        if msg.header.frame_id and msg.header.frame_id != self.reference_frame:
+            self.get_logger().error(
+                f"Odometry is published in '{msg.header.frame_id}' but markers "
+                f"are stored in '{self.reference_frame}'. Set reference_frame to "
+                f"match, or the markers will not line up with the exported map."
+            )
+        if msg.child_frame_id and msg.child_frame_id != self.odom_child_frame:
+            self.get_logger().warning(
+                f"Odometry tracks '{msg.child_frame_id}', not the configured "
+                f"odom_child_frame '{self.odom_child_frame}'; using the former."
+            )
+            self.odom_child_frame = msg.child_frame_id
 
     def _on_image(self, msg):
         try:
@@ -394,19 +480,75 @@ class ArucoDetectorNode(Node):
             np.array([rotation.x, rotation.y, rotation.z, rotation.w]),
         )
 
+    def _camera_pose(self, item):
+        """Pose of the sighting's camera frame in the reference frame.
+
+        Built from two independent pieces, because only one of them is safe to
+        take from TF: the camera's mounting on the body (static, owned by
+        robot_state_publisher) is a transform lookup, while the body's odometry
+        pose comes from the odometry topic RTAB-Map itself records. Returns
+        None while either piece is unavailable for this sighting's stamp.
+        """
+        mount = self._lookup(self.odom_child_frame, item.frame_id, item.time)
+        if mount is None:
+            return None
+        if self.odom_from_topic:
+            base = self.odom_history.pose_at(item.stamp, self.max_odom_gap)
+            if base is None:
+                return None
+            self._cross_check_odom(item, base)
+        else:
+            base = self._lookup(
+                self.reference_frame, self.odom_child_frame, item.time
+            )
+            if base is None:
+                return None
+        return geometry.compose(base[0], base[1], mount[0], mount[1])
+
+    def _cross_check_odom(self, item, base):
+        """Report a TF tree that disagrees with the odometry topic.
+
+        They describe the same pose, so a disagreement means another publisher
+        has taken over the odometry child frame -- the failure that put markers
+        near the odometry origin instead of under the camera.
+        """
+        if self.cross_check_m <= 0.0:
+            return
+        from_tf = self._lookup(
+            self.reference_frame, self.odom_child_frame, item.time
+        )
+        if from_tf is None:
+            return
+        error = float(np.linalg.norm(from_tf[0] - base[0]))
+        if error > self.cross_check_m:
+            self.get_logger().error(
+                f"TF disagrees with the odometry topic by {error:.2f} m for "
+                f"{self.reference_frame} -> {self.odom_child_frame} at "
+                f"t={item.stamp:.3f}: topic says "
+                f"({base[0][0]:+.2f}, {base[0][1]:+.2f}, {base[0][2]:+.2f}), TF "
+                f"says ({from_tf[0][0]:+.2f}, {from_tf[0][1]:+.2f}, "
+                f"{from_tf[0][2]:+.2f}). Something else is publishing a "
+                f"transform for '{self.odom_child_frame}'. Markers use the "
+                f"topic and stay correct; anything reading TF does not.",
+                throttle_duration_sec=10.0,
+            )
+
     def _resolve_pending(self):
         if not self._pending:
             return
         latest = self.latest_image_stamp
         still_pending = []
         for item in self._pending:
-            resolved = self._lookup(self.reference_frame, item.frame_id, item.time)
+            resolved = self._camera_pose(item)
             if resolved is None:
                 if latest is not None and latest - item.stamp > self.tf_timeout:
                     self._dropped_for_tf += 1
+                    source = (
+                        "odometry topic" if self.odom_from_topic else "TF"
+                    )
                     self.get_logger().warning(
-                        f"No {self.reference_frame} -> {item.frame_id} transform "
-                        f"for marker {item.marker_id} at t={item.stamp:.3f}; "
+                        f"No {self.reference_frame} pose from the {source} for "
+                        f"marker {item.marker_id} at t={item.stamp:.3f}; "
                         f"dropped {self._dropped_for_tf} sightings so far",
                         throttle_duration_sec=5.0,
                     )
@@ -414,10 +556,7 @@ class ArucoDetectorNode(Node):
                 still_pending.append(item)
                 continue
 
-            translation, rotation = resolved
-            position, orientation = geometry.compose(
-                translation, rotation, item.position, item.orientation
-            )
+            position, orientation = resolved
             confirmation = self.tracker.add(
                 Sighting(
                     marker_id=item.marker_id,
@@ -428,11 +567,33 @@ class ArucoDetectorNode(Node):
                     depth_range_m=item.depth_range_m,
                 )
             )
-            if confirmation is not None:
+            if confirmation is not None and self._accept(confirmation):
                 self._on_confirmed(confirmation, item.time)
         self._pending = still_pending
         if latest is not None:
             self.tracker.expire(latest)
+
+    def _accept(self, confirmation) -> bool:
+        """Refuse a confirmation whose own samples do not agree on a position.
+
+        Held long enough is not the same as measured well: a run whose samples
+        scatter by tens of centimetres has not located anything, and writing its
+        median to the log would present that guess as a finding.
+        """
+        if self.max_spread_m <= 0.0:
+            return True
+        if confirmation.position_spread_m <= self.max_spread_m:
+            return True
+        self._rejected_for_spread += 1
+        self.get_logger().warning(
+            f"Marker {confirmation.marker_id} held for "
+            f"{confirmation.held_seconds:.1f}s but its {confirmation.sample_count} "
+            f"samples scatter {confirmation.position_spread_m:.2f} m (limit "
+            f"{self.max_spread_m:.2f} m); not recorded. Rejected "
+            f"{self._rejected_for_spread} so far -- check the odometry pose and "
+            f"marker_length, or raise max_position_spread_m if this is expected."
+        )
+        return False
 
     def _on_confirmed(self, confirmation, time):
         role = self.role_for(confirmation.marker_id)
