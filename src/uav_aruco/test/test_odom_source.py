@@ -122,3 +122,28 @@ def test_a_stamp_older_than_the_history_is_refused():
     history.add(20.0, (0.0, 0.0, 0.0), IDENTITY)
     history.add(20.1, (1.0, 0.0, 0.0), IDENTITY)
     assert history.pose_at(19.95, max_gap_seconds=0.2) is None
+
+
+def test_a_lagging_transform_is_dated_against_the_poses_actually_held():
+    """From a logged run: TF read (+0.28,-1.15,-0.22) while the topic read
+    (-0.14,+0.96,-0.19) -- 2.16 m apart. The TF value was not wrong, it was
+    where the robot had been 1.5 s earlier."""
+    history = PoseHistory()
+    history.add(100.0, (0.28, -1.15, -0.22), IDENTITY)
+    history.add(101.0, (0.10, -0.10, -0.20), IDENTITY)
+    history.add(101.5, (-0.14, 0.96, -0.19), IDENTITY)
+    stamp, distance = history.closest_to((0.28, -1.15, -0.22))
+    assert distance < 0.01
+    assert 101.5 - stamp == pytest.approx(1.5)
+
+
+def test_a_value_the_robot_never_held_is_not_dated_to_a_near_one():
+    history = PoseHistory()
+    history.add(100.0, (0.0, 0.0, 0.0), IDENTITY)
+    history.add(100.1, (0.1, 0.0, 0.0), IDENTITY)
+    _, distance = history.closest_to((50.0, 50.0, 50.0))
+    assert distance > 10.0
+
+
+def test_an_empty_history_dates_nothing():
+    assert PoseHistory().closest_to((0.0, 0.0, 0.0)) is None

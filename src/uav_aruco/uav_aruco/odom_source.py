@@ -98,6 +98,21 @@ class PoseHistory:
             del self._orientations[:excess]
         return True
 
+    def closest_to(self, position):
+        """Return (stamp, distance) of the held pose nearest `position`.
+
+        Used to date a transform that disagrees with the topic: if the TF
+        value matches a pose the robot held some seconds ago, the transform
+        stream is behind, which is a different fault from two publishers
+        writing different values for the same instant.
+        """
+        if not self._stamps:
+            return None
+        target = np.asarray(position, dtype=np.float64).reshape(3)
+        distances = np.linalg.norm(np.vstack(self._positions) - target, axis=1)
+        index = int(np.argmin(distances))
+        return self._stamps[index], float(distances[index])
+
     def pose_at(
         self, stamp: float, max_gap_seconds: float = 0.2
     ) -> Optional[Tuple[np.ndarray, np.ndarray]]:

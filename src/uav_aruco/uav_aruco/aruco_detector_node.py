@@ -656,22 +656,24 @@ class ArucoDetectorNode(Node):
         if error <= self.cross_check_m:
             return
 
-        # Say which of the two it is rather than naming one cause. A transform
-        # stream that trails the topic reads as a disagreement of exactly the
-        # distance travelled meanwhile, and is a different problem from two
-        # publishers writing different values for the same instant.
-        newest = self._latest_tf_stamp()
-        if newest is not None and item.stamp - newest > self.max_odom_gap:
+        # Say which of the two it is rather than naming one cause. Date the TF
+        # value against the poses actually held: a transform stream that trails
+        # the topic reports a pose the robot really was at, just seconds ago.
+        # Comparing against the newest transform in the buffer is not enough --
+        # the newest can be current while the entries around this stamp are
+        # sparse, and the interpolation between them lands in the past.
+        matched = self.odom_history.closest_to(from_tf[0])
+        if matched is not None and matched[1] < error * 0.5:
             reason = (
-                f"TF is {item.stamp - newest:.2f}s behind the odometry topic "
-                f"(newest transform t={newest:.3f}), so it is still reporting "
-                f"where the robot was, not where it is"
+                f"that is where the robot was {item.stamp - matched[0]:.2f}s "
+                f"earlier (matched to {matched[1]:.2f} m), so the transform "
+                f"stream is behind the topic rather than contradicting it"
             )
         else:
             reason = (
-                f"TF holds a different value at the same instant; check with "
-                f"`ros2 node list` whether anything besides visual odometry "
-                f"publishes a transform for '{self.odom_child_frame}'"
+                f"that matches no pose the robot has held, so something "
+                f"besides visual odometry may be publishing a transform for "
+                f"'{self.odom_child_frame}' -- check `ros2 node list`"
             )
         self.get_logger().error(
             f"TF disagrees with the odometry topic by {error:.2f} m for "
