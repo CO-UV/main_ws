@@ -83,3 +83,42 @@ def test_the_history_stays_bounded():
     assert len(history) == 10
     assert history.oldest_stamp == 90.0
     assert history.newest_stamp == 99.0
+
+
+def test_the_lost_odometry_pose_is_refused_not_raised():
+    """rgbd_odometry runs with publish_null_when_lost, so a lost frame arrives
+    as an all-zero pose. Raising on it killed the whole node."""
+    history = PoseHistory()
+    assert history.add(10.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)) is False
+    assert len(history) == 0
+
+
+def test_a_non_finite_sample_is_refused():
+    history = PoseHistory()
+    assert history.add(10.0, (float("nan"), 0.0, 0.0), IDENTITY) is False
+    assert history.add(float("inf"), (0.0, 0.0, 0.0), IDENTITY) is False
+    assert history.add(10.0, (0.0, 0.0, 0.0), (0.0, 0.0, float("nan"), 1.0)) is False
+    assert len(history) == 0
+
+
+def test_a_usable_sample_reports_that_it_was_kept():
+    history = PoseHistory()
+    assert history.add(10.0, (0.0, 0.0, 0.0), IDENTITY) is True
+
+
+def test_clearing_forgets_everything():
+    history = PoseHistory()
+    history.add(10.0, (0.0, 0.0, 0.0), IDENTITY)
+    history.add(10.1, (1.0, 0.0, 0.0), IDENTITY)
+    history.clear()
+    assert len(history) == 0
+    assert history.pose_at(10.05) is None
+
+
+def test_a_stamp_older_than_the_history_is_refused():
+    """After a restart the history holds only the new space; a sighting from
+    before it must not be anchored to the first sample of the new one."""
+    history = PoseHistory()
+    history.add(20.0, (0.0, 0.0, 0.0), IDENTITY)
+    history.add(20.1, (1.0, 0.0, 0.0), IDENTITY)
+    assert history.pose_at(19.95, max_gap_seconds=0.2) is None

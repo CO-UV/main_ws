@@ -156,6 +156,25 @@ class ConfirmationTracker:
             depth_range_m=_median_or_none([s.depth_range_m for s in track.sightings]),
         )
 
+    def drop(self, marker_id: int) -> bool:
+        """Forget the run for one marker so it can be measured again.
+
+        A confirmation the caller refuses must not leave the track marked
+        confirmed, or the marker is locked out until it leaves the view.
+        """
+        return self._tracks.pop(int(marker_id), None) is not None
+
+    def reset(self) -> List[int]:
+        """Drop every run in progress. Returns the marker IDs dropped.
+
+        Used when odometry restarts: the sightings already collected are in the
+        old odometry space, and averaging them with the ones that follow would
+        report a position that is in neither.
+        """
+        dropped = sorted(self._tracks)
+        self._tracks.clear()
+        return dropped
+
     def expire(self, now_stamp: float) -> List[int]:
         """Drop runs whose marker stopped being seen. Returns dropped IDs."""
         dropped = [

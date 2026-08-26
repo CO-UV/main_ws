@@ -169,3 +169,43 @@ def test_orientation_average_survives_sign_flips():
 def test_invalid_settings_are_rejected(kwargs):
     with pytest.raises(ValueError):
         ConfirmationTracker(**kwargs)
+
+
+def test_reset_drops_every_run_in_progress():
+    """Odometry restarted: the samples so far are in a space that is gone."""
+    tracker = ConfirmationTracker(hold_seconds=3.0, min_samples=2)
+    tracker.add(Sighting(1, 100.0, np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0])))
+    tracker.add(Sighting(2, 100.1, np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0])))
+    assert tracker.reset() == [1, 2]
+    assert tracker.progress() == {}
+
+
+def test_reset_on_an_idle_tracker_reports_nothing():
+    assert ConfirmationTracker().reset() == []
+
+
+def test_dropping_one_marker_lets_it_be_measured_again():
+    """A refused confirmation must not leave the track marked confirmed."""
+    tracker = ConfirmationTracker(hold_seconds=1.0, max_gap_seconds=0.5, min_samples=2)
+    identity = np.array([0.0, 0.0, 0.0, 1.0])
+    first = None
+    for index in range(6):
+        result = tracker.add(
+            Sighting(1, 100.0 + index * 0.25, np.zeros(3), identity)
+        )
+        first = first or result
+    assert first is not None
+    assert tracker.drop(1) is True
+    assert tracker.progress() == {}
+
+    second = None
+    for index in range(6):
+        result = tracker.add(
+            Sighting(1, 110.0 + index * 0.25, np.zeros(3), identity)
+        )
+        second = second or result
+    assert second is not None, "the marker must be able to confirm again"
+
+
+def test_dropping_an_unknown_marker_reports_nothing_was_dropped():
+    assert ConfirmationTracker().drop(7) is False

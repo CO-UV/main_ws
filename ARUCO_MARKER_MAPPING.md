@@ -57,6 +57,14 @@ odometry 성분이 사라진다. 그러면 마커는 카메라 아래가 아니�
 마커는 토픽 값을 쓰므로 그대로 맞지만, **TF를 읽는 다른 모든 것(RViz 포함)은
 틀린 상태**라는 뜻이므로 원인을 찾아야 한다.
 
+### odometry가 끊길 때
+
+visual odometry는 `publish_null_when_lost=true`로 돌기 때문에, tracking을 잃으면
+메시지가 안 오는 게 아니라 **pose가 전부 0인 메시지**가 온다. 이건 pose가 아니고,
+그 뒤에 reset이 따라올 수 있다(=좌표계가 새로 시작된다). 그래서 null을 받으면
+odometry 이력과 진행 중이던 run을 모두 버리고 회복을 기다린다. 끊긴 구간을 사이에
+두고 보간하거나, reset 전후 표본을 하나의 중앙값으로 섞지 않기 위해서다.
+
 ## 3. 3초 연속 검출 확정
 
 한 프레임의 탐지는 신뢰하지 않는다. `hold_seconds`(기본 3.0초) 동안 **연속으로**
@@ -271,6 +279,9 @@ class MarkerDetector:
 | PnP 거리와 depth 거리가 크게 다름 | `marker_length` 실측값, depth registration |
 | 확정이 안 됨 | HUD의 `hold x/3.0s`. 공백이 `max_gap_seconds`를 넘는지 |
 | `No odom pose from the ...` 경고 | visual odometry가 살아 있는지. VO가 죽으면 마커를 배치할 수 없다 |
+| HUD `[odom LOST -> cannot place]` | VO가 tracking을 잃음. 회복될 때까지 확정 불가, 진행 중이던 run은 버려진다 |
+| HUD `[waiting odom -> cannot place]` | `odom_topic`이 실제 발행 토픽과 다른지 확인 |
+| HUD `[too scattered xN]` | 확정은 됐지만 산포가 커서 거부됨. `max_position_spread_m` 참고 |
 | `TF disagrees with the odometry topic` 오류 | `base_link` transform을 발행하는 다른 노드. `ros2 node list`로 UGV 잔여 노드 확인 |
 | 마커가 RViz에서 odom 원점 근처 바닥에 찍힘 | 위와 같은 원인. 2절 참고 |
 | `samples scatter ... not recorded` 경고 | `marker_length` 실측값, odometry 품질. 값 자체가 못 믿을 수준이라는 뜻 |

@@ -57,23 +57,46 @@ class PoseHistory:
     def oldest_stamp(self) -> Optional[float]:
         return self._stamps[0] if self._stamps else None
 
-    def add(self, stamp: float, position, orientation) -> None:
-        """Record one odometry sample.
+    def clear(self) -> None:
+        """Forget every sample.
 
-        Out-of-order samples are dropped: this link delivers stale frames, and
-        inserting one behind the newest would corrupt the bracketing search.
+        Called when odometry restarts: the poses after a reset are in a new
+        space, and interpolating from one side of that break to the other
+        produces a pose that was never true.
+        """
+        self._stamps.clear()
+        self._positions.clear()
+        self._orientations.clear()
+
+    def add(self, stamp: float, position, orientation) -> bool:
+        """Record one odometry sample; return whether it was usable.
+
+        Rejects rather than raises. This runs in a subscription callback, and
+        an exception there kills the whole node -- which is exactly what a
+        lost-odometry message, published with an all-zero pose, once did.
         """
         stamp = float(stamp)
+        if not np.isfinite(stamp):
+            return False
+        # Out-of-order samples are dropped: this link delivers stale frames,
+        # and inserting one behind the newest would corrupt the bracketing.
         if self._stamps and stamp <= self._stamps[-1]:
-            return
+            return False
+        position = np.asarray(position, dtype=np.float64).reshape(3)
+        orientation = np.asarray(orientation, dtype=np.float64).reshape(4)
+        if not (np.all(np.isfinite(position)) and np.all(np.isfinite(orientation))):
+            return False
+        if float(np.linalg.norm(orientation)) < 1e-9:
+            return False
         self._stamps.append(stamp)
-        self._positions.append(np.asarray(position, dtype=np.float64).reshape(3))
+        self._positions.append(position)
         self._orientations.append(geometry.normalize(orientation))
         if len(self._stamps) > self.capacity:
             excess = len(self._stamps) - self.capacity
             del self._stamps[:excess]
             del self._positions[:excess]
             del self._orientations[:excess]
+        return True
 
     def pose_at(
         self, stamp: float, max_gap_seconds: float = 0.2
@@ -91,11 +114,18 @@ class PoseHistory:
 
         if index < len(self._stamps) and self._stamps[index] == stamp:
             return self._positions[index].copy(), self._orientations[index].copy()
-        if index == 0 or index == len(self._stamps):
-            # Before the first or after the last sample: only accept an exact
-            # enough match at the boundary, never a linear extrapolation.
-            edge = 0 if index == 0 else len(self._stamps) - 1
-            if abs(self._stamps[edge] - stamp) <= max_gap_seconds:
+        if index == 0:
+            # Older than anything held. Either the history was just cleared
+            # because odometry restarted, or the buffer has wrapped past this
+            # sighting. Both mean the pose for this stamp is gone, not that the
+            # oldest sample is a fair stand-in for it.
+            return None
+        if index == len(self._stamps):
+            # Newer than anything held: odometry trails the image it is
+            # computed from by about a frame, so accept the newest sample
+            # within the gap and let anything older wait for the next one.
+            edge = len(self._stamps) - 1
+            if stamp - self._stamps[edge] <= max_gap_seconds:
                 return self._positions[edge].copy(), self._orientations[edge].copy()
             return None
 

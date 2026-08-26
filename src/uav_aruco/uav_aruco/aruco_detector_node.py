@@ -84,6 +84,14 @@ _ROLE_COLOR_DEFAULT = ColorRGBA(r=0.85, g=0.85, b=0.20, a=0.90)
 _MAX_PENDING = 600
 
 
+def _is_usable_odom(position, orientation) -> bool:
+    """Reject the all-zero pose visual odometry publishes when it is lost."""
+    values = np.asarray(tuple(position) + tuple(orientation), dtype=np.float64)
+    if not np.all(np.isfinite(values)):
+        return False
+    return float(np.linalg.norm(np.asarray(orientation, dtype=np.float64))) > 1e-9
+
+
 class _Pending:
     """A sighting waiting for the TF that turns it into an odom-frame pose."""
 
@@ -197,6 +205,8 @@ class ArucoDetectorNode(Node):
         self._rejected_for_spread = 0
         self.odom_history = PoseHistory()
         self._odom_frames_checked = False
+        self._odom_lost = False
+        self._odom_outages = 0
 
         dictionary = str(self.get_parameter("dictionary").value)
         self.detector = OpenCvArucoDetector(dictionary)
@@ -314,19 +324,46 @@ class ArucoDetectorNode(Node):
         if not self._odom_frames_checked:
             self._odom_frames_checked = True
             self._check_odom_frames(msg)
+
+        orientation = (
+            msg.pose.pose.orientation.x,
+            msg.pose.pose.orientation.y,
+            msg.pose.pose.orientation.z,
+            msg.pose.pose.orientation.w,
+        )
+        position = (
+            msg.pose.pose.position.x,
+            msg.pose.pose.position.y,
+            msg.pose.pose.position.z,
+        )
+        # Visual odometry runs with publish_null_when_lost, so a lost frame
+        # arrives as an all-zero pose rather than not at all. It is not a pose,
+        # and what follows it may be a restart into a fresh space, so drop the
+        # history and any run in progress instead of bridging across the break.
+        if not _is_usable_odom(position, orientation):
+            self._on_odom_lost()
+            return
+
+        self._odom_lost = False
         self.odom_history.add(
             msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
-            (
-                msg.pose.pose.position.x,
-                msg.pose.pose.position.y,
-                msg.pose.pose.position.z,
-            ),
-            (
-                msg.pose.pose.orientation.x,
-                msg.pose.pose.orientation.y,
-                msg.pose.pose.orientation.z,
-                msg.pose.pose.orientation.w,
-            ),
+            position,
+            orientation,
+        )
+
+    def _on_odom_lost(self):
+        if self._odom_lost:
+            return
+        self._odom_lost = True
+        self._odom_outages += 1
+        self.odom_history.clear()
+        interrupted = self.tracker.reset()
+        self._pending.clear()
+        detail = f", interrupting marker {interrupted}" if interrupted else ""
+        self.get_logger().warning(
+            f"Visual odometry reported lost ({self._odom_outages} so far)"
+            f"{detail}. Markers cannot be placed until it recovers.",
+            throttle_duration_sec=5.0,
         )
 
     def _check_odom_frames(self, msg):
@@ -585,6 +622,9 @@ class ArucoDetectorNode(Node):
         if confirmation.position_spread_m <= self.max_spread_m:
             return True
         self._rejected_for_spread += 1
+        # Let the marker rebuild a run and try again, rather than leaving the
+        # track confirmed and the marker unmeasurable for the rest of the run.
+        self.tracker.drop(confirmation.marker_id)
         self.get_logger().warning(
             f"Marker {confirmation.marker_id} held for "
             f"{confirmation.held_seconds:.1f}s but its {confirmation.sample_count} "
@@ -741,8 +781,14 @@ class ArucoDetectorNode(Node):
         )
         if self.K is None:
             txt += "   [waiting camera_info -> no PnP range]"
+        if self._odom_lost:
+            txt += "   [odom LOST -> cannot place]"
+        elif self.odom_from_topic and len(self.odom_history) == 0:
+            txt += "   [waiting odom -> cannot place]"
+        if self._rejected_for_spread:
+            txt += f"   [too scattered x{self._rejected_for_spread}]"
         if self._pending:
-            txt += f"   [tf pending {len(self._pending)}]"
+            txt += f"   [pending {len(self._pending)}]"
         cv2.putText(
             frame, txt, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
             (255, 255, 255), 2, cv2.LINE_AA,
