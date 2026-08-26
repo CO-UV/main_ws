@@ -424,9 +424,9 @@ def parse_arguments(argv: Optional[Sequence[str]] = None):
     parser.add_argument(
         "--boundary-margin",
         type=float,
-        default=0.10,
-        help="Metres of no-go band just inside the edge of the mapped "
-        "area; Nav2 adds robot_radius and inflation on top. 0 disables it",
+        default=0.0,
+        help="Extra keep-out inside the map edge, beyond the robot_radius "
+        "Nav2 already inflates there. Costs mapped floor; 0 is usually right",
     )
     parser.add_argument("--no-rviz", action="store_true")
     parser.add_argument(

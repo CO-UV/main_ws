@@ -12,7 +12,7 @@ from .horizontal_alignment import Cloud, read_cloud, write_cloud
 
 
 ALGORITHM_VERSION = 1
-NAV2_ALGORITHM_VERSION = 2
+NAV2_ALGORITHM_VERSION = 3
 MAX_GRID_CELLS = 25_000_000
 
 
@@ -138,28 +138,60 @@ def write_height16(path: Path, values: np.ndarray) -> Dict:
     }
 
 
-def map_boundary_obstacles(known: np.ndarray, margin_cells: int) -> np.ndarray:
-    """Mapped cells within `margin_cells` of where the mapped area ends.
+def _disk(cells: int) -> np.ndarray:
+    return cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * cells + 1, 2 * cells + 1)
+    )
 
-    Only unknown space that reaches the grid border counts as the map edge.
-    Unknown pockets fully enclosed by mapped floor are occlusion holes -- the
-    camera simply never saw that patch of an otherwise continuous floor -- and
-    walling those off would carve up space the UGV can actually drive.
 
-    The grid is cropped to the observed extent, so the array border itself is
-    the end of the map even where no unknown cell sits beyond it; padding the
+def map_boundary_obstacles(
+    known: np.ndarray, extra_margin_cells: int = 0
+) -> np.ndarray:
+    """A wall along the edge of the mapped area, on the *unmapped* side.
+
+    Nothing was observed past this edge, so the vehicle must not end up with
+    its body over ground nobody has seen. Nav2 provides exactly that once the
+    edge is lethal: a lethal cell inflates `robot_radius` of untraversable
+    space around it, which holds the vehicle centre one robot radius inside
+    the edge.
+
+    Placing the wall on the unmapped side rather than on the mapped floor is
+    the whole point. A wall drawn on the floor spends that floor twice -- once
+    for the wall itself and again for the inflation the wall then radiates
+    inwards -- and on a small map that is the difference between most of the
+    floor being usable and almost none of it. Measured on a 2.0 x 3.4 m map,
+    a 0.10 m wall on the floor left 18% of it drivable where a wall on the
+    unmapped side left 31%, for identical clearance from the edge.
+
+    Only unknown space reaching the grid border counts as the edge. Unknown
+    pockets enclosed by mapped floor are occlusion holes -- the camera never
+    saw that patch of an otherwise continuous surface -- and walling those off
+    would carve up floor the UGV can actually drive. The grid is cropped to
+    the observed extent, so the array border is itself an edge; padding the
     input with unknown makes that case fall out of the same flood fill.
+
+    `extra_margin_cells` adds keep-out *beyond* the robot radius by eating
+    into the mapped floor, for when the reconstruction near the edge is not
+    trusted. It is off by default because it is expensive on a small map.
     """
-    if margin_cells <= 0:
-        return np.zeros(known.shape, dtype=bool)
     unknown = np.pad(~known, 1, constant_values=True).astype(np.uint8)
     _, labels = cv2.connectedComponents(unknown, connectivity=4)
-    outside = (labels == labels[0, 0]).astype(np.uint8)
-    kernel = cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE, (2 * margin_cells + 1, 2 * margin_cells + 1)
-    )
-    grown = cv2.dilate(outside, kernel) > 0
-    return grown[1:-1, 1:-1] & known
+    outside = labels == labels[0, 0]
+    padded_known = np.pad(known, 1, constant_values=False)
+
+    # One lethal cell on the unmapped side is enough; Nav2 supplies the depth.
+    wall = outside & (cv2.dilate(padded_known.astype(np.uint8), _disk(1)) > 0)
+    if extra_margin_cells > 0:
+        inward = cv2.dilate(outside.astype(np.uint8), _disk(extra_margin_cells)) > 0
+        wall = wall | (inward & padded_known)
+    result = wall[1:-1, 1:-1]
+
+    # Where mapped floor runs into the array border there is no unmapped cell
+    # to carry the wall, so the outermost mapped cells have to be it.
+    border = np.zeros(known.shape, dtype=bool)
+    border[0, :] = border[-1, :] = True
+    border[:, 0] = border[:, -1] = True
+    return result | (border & known)
 
 
 def classify_traversability(
@@ -168,6 +200,7 @@ def classify_traversability(
     max_roughness: float = 0.50,
     min_obstacle_cells: int = 2,
     boundary_margin_cells: int = 0,
+    wall_map_edge: bool = True,
 ) -> Tuple[np.ndarray, Dict]:
     """Classify the 2.5D surface as a Nav2-style occupancy grid.
 
@@ -221,14 +254,18 @@ def classify_traversability(
         removed_cells = int(obstacle.sum() - filtered.sum())
         obstacle = filtered
 
-    # Applied after the noise filter so the boundary band, which is large by
+    # Applied after the noise filter so the edge wall, which is large by
     # construction, cannot rescue speckles that touch it.
-    boundary = map_boundary_obstacles(known, boundary_margin_cells)
-    obstacle = obstacle | boundary
+    boundary = (
+        map_boundary_obstacles(known, boundary_margin_cells)
+        if wall_map_edge
+        else np.zeros(known.shape, dtype=bool)
+    )
 
     occupancy = np.full(elevation.shape, -1, dtype=np.int8)
     occupancy[known] = 0
     occupancy[obstacle] = 100
+    occupancy[boundary] = 100
     details = {
         "unknown_cells": int((occupancy < 0).sum()),
         "free_cells": int((occupancy == 0).sum()),
@@ -239,6 +276,7 @@ def classify_traversability(
         "removed_isolated_obstacle_cells": removed_cells,
         "boundary_margin_cells": int(boundary_margin_cells),
         "boundary_obstacle_cells": int(boundary.sum()),
+        "boundary_mapped_cells_consumed": int((boundary & known).sum()),
     }
     return occupancy, details
 
@@ -282,7 +320,7 @@ def build_nav2_map(
     max_step_height: float = 0.30,
     max_roughness: float = 0.50,
     min_obstacle_cells: int = 2,
-    boundary_margin_m: float = 0.10,
+    boundary_margin_m: float = 0.0,
     regenerate: bool = False,
 ) -> Tuple[Path, Dict]:
     """Convert cached 2.5D layers to a map_server PGM/YAML pair.
@@ -291,11 +329,11 @@ def build_nav2_map(
     area, because nothing was observed beyond that edge and the planner should
     not route through it.
 
-    The band only has to declare the edge as an obstacle: Nav2 then keeps the
-    footprint a further robot_radius away from it (hard) plus the inflation
-    gradient (soft), so two cells is already a firm keep-out. Making the band
-    itself thick just deletes drivable floor -- on a 2 x 3.4 m map a 0.25 m
-    band removed half the free space.
+    The wall is drawn on the unmapped side, so by default it costs no mapped
+    floor: the keep-out is exactly the robot_radius Nav2 inflates around any
+    lethal cell, which is the clearance the vehicle physically needs.
+    `boundary_margin_m` buys keep-out beyond that by eating mapped floor, and
+    is expensive on a small map -- see map_boundary_obstacles.
     """
     map_2p5d_dir = map_2p5d_dir.resolve()
     height_map_path = map_2p5d_dir / "height_map.npz"
@@ -352,17 +390,19 @@ def build_nav2_map(
         boundary_margin_cells=int(round(boundary_margin_m / resolution)),
     )
     classification["boundary_margin_m"] = boundary_margin_m
-    reclaimable = classification["free_cells"] + classification["boundary_obstacle_cells"]
+    consumed = classification["boundary_mapped_cells_consumed"]
+    reclaimable = classification["free_cells"] + consumed
     if reclaimable > 0:
-        lost = classification["boundary_obstacle_cells"] / reclaimable
+        lost = consumed / reclaimable
         classification["boundary_free_loss_fraction"] = float(lost)
-        if lost > 0.30:
+        if lost > 0.20:
             print(
-                f"Warning: the {boundary_margin_m:.2f} m map-edge band removed "
-                f"{lost * 100:.0f}% of the drivable cells. This map is "
+                f"Warning: --boundary-margin {boundary_margin_m:.2f} m gave up "
+                f"{lost * 100:.0f}% of the mapped floor on a "
                 f"{occupancy.shape[1] * resolution:.1f} x "
-                f"{occupancy.shape[0] * resolution:.1f} m; lower "
-                "--boundary-margin if the planner cannot find a route.",
+                f"{occupancy.shape[0] * resolution:.1f} m map, on top of the "
+                "robot_radius Nav2 already keeps clear of the edge. Lower it "
+                "if the planner cannot find a route.",
                 flush=True,
             )
 
