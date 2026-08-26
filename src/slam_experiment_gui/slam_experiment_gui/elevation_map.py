@@ -303,7 +303,7 @@ def build_nav2_map(
     max_step_height: float = 0.30,
     max_roughness: float = 0.50,
     min_obstacle_cells: int = 2,
-    boundary_margin_m: float = 0.10,
+    boundary_margin_m: float = 0.25,
     regenerate: bool = False,
 ) -> Tuple[Path, Dict]:
     """Convert cached 2.5D layers to a map_server PGM/YAML pair.

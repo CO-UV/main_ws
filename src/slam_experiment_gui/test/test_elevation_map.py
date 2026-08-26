@@ -147,7 +147,7 @@ def test_edge_keepout_is_on_by_default_and_invalidates_the_cache(tmp_path):
 
     _, default_metadata = build_nav2_map(output)
     assert default_metadata["classification"]["boundary_keepout_cells"] > 0
-    assert default_metadata["classification"]["boundary_margin_m"] == 0.10
+    assert default_metadata["classification"]["boundary_margin_m"] == 0.25
 
     # A different margin must not be served from the previous run's cache.
     _, wider = build_nav2_map(output, boundary_margin_m=0.5)

@@ -213,10 +213,13 @@ def rviz_command(rviz_config: Path, topic: str) -> List[str]:
 
 
 def nav2_launch_command(
-    map_yaml: Path, topic: str, launch_rviz: bool = True
+    map_yaml: Path,
+    topic: str,
+    launch_rviz: bool = True,
+    robot_radius: Optional[float] = None,
 ) -> List[str]:
     """Start the UGV path-only Nav2 stack for one generated map."""
-    return [
+    command = [
         "ros2",
         "launch",
         "ugv_bringup",
@@ -225,6 +228,9 @@ def nav2_launch_command(
         f"cloud_topic:={topic}",
         f"launch_rviz:={'true' if launch_rviz else 'false'}",
     ]
+    if robot_radius is not None:
+        command.append(f"robot_radius:={robot_radius:.3f}")
+    return command
 
 
 def load_ply(path: Path):
@@ -424,9 +430,15 @@ def parse_arguments(argv: Optional[Sequence[str]] = None):
     parser.add_argument(
         "--boundary-margin",
         type=float,
-        default=0.10,
+        default=0.25,
         help="How far inside the edge of the mapped area the planner must "
         "stop. Returned to unknown, so it adds no inflated cost; 0 disables",
+    )
+    parser.add_argument(
+        "--robot-radius",
+        type=float,
+        help="Inscribed radius for the untraversable band around "
+        "obstacles; overrides the planner config",
     )
     parser.add_argument("--no-rviz", action="store_true")
     parser.add_argument(
@@ -556,7 +568,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             )
             viewer_process = subprocess.Popen(
                 nav2_launch_command(
-                    map_yaml, topic, launch_rviz=not args.no_rviz
+                    map_yaml,
+                    topic,
+                    launch_rviz=not args.no_rviz,
+                    robot_radius=args.robot_radius,
                 )
             )
         elif not args.no_rviz:

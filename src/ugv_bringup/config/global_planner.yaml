@@ -23,7 +23,19 @@ global_costmap:
       publish_frequency: 1.0
       global_frame: map
       robot_base_frame: base_link
-      robot_radius: 0.22
+      # Inscribed radius, which is what the inflation layer uses for the
+      # band NavFn refuses to cross (the cyan cells in RViz). 0.22 m is the
+      # vehicle's circumscribed radius -- centre to its furthest point -- and
+      # feeding that in treats a non-circular chassis as a circle of its own
+      # diagonal, inflating every obstacle by ~40% more than it needs. For a
+      # square chassis with a 0.22 m half-diagonal the inscribed radius is
+      # 0.22 / sqrt(2) = 0.156.
+      #
+      # Set robot_radius:=0.22 on the launch file if the chassis really is
+      # circular, or replace this with the true outline, which lets Nav2
+      # derive both radii itself:
+      #   footprint: "[[0.155,0.155],[0.155,-0.155],[-0.155,-0.155],[-0.155,0.155]]"
+      robot_radius: 0.16
       resolution: 0.05
       track_unknown_space: true
       plugins: ["static_layer", "inflation_layer"]
