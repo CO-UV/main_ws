@@ -4,7 +4,7 @@ project(uav_slam)
 find_package(ament_cmake REQUIRED)
 
 install(
-  DIRECTORY launch config urdf rviz
+  DIRECTORY launch urdf rviz
   DESTINATION share/${PROJECT_NAME}
 )
 

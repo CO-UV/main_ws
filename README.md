@@ -25,9 +25,11 @@ sudo apt install -y \
   ros-humble-rqt-image-view \
   ros-humble-depth-image-proc \
   ros-humble-realsense2-description \
-  ros-humble-robot-localization \
+  ros-humble-robot-state-publisher \
   ros-humble-rtabmap-ros \
   ros-humble-rviz2 \
+  ros-humble-tf2-tools \
+  ros-humble-xacro \
   python3-opencv \
   python3-numpy \
   python3-colcon-common-extensions
@@ -137,7 +139,10 @@ rqt_image_view /main/uav/camera/color/image_raw       # 색상 정상인지 육�
 
 ## 9. RGB-D SLAM 실행
 
-UAV의 RGB-D와 FC IMU를 함께 사용하는 기본 파이프라인은 다음과 같이 실행한다.
+이 워크스페이스의 SLAM은 **카메라 전용 RGB-D 파이프라인 하나만 사용한다.**
+Visual odometry가 `/vo/odom`과 `odom -> base_link` TF를 직접 발행하고,
+RTAB-Map은 `/vo/odom`을 사용해 `map -> odom` TF를 발행한다. IMU, EKF,
+`/odometry/filtered`는 사용하지 않는다.
 
 ```bash
 ros2 launch uav_slam slam_bringup.launch.py
@@ -150,16 +155,8 @@ ros2 launch uav_slam slam_bringup.launch.py
 ros2 launch uav_slam slam_bringup.launch.py decompress:=false
 ```
 
-IMU/EKF 없이 카메라만 벤치 테스트할 때는 camera-only 구성을 사용한다. 이 모드는
-visual odometry가 `/vo/odom`과 `odom -> base_link` TF를 직접 발행하고 RTAB-Map은
-이를 그대로 사용한다. `/uav/imu`, EKF, `/odometry/filtered`는 이 경로에 포함되지
-않는다.
-
-```bash
-ros2 launch uav_slam slam_camera_only.launch.py
-# 압축 해제 노드가 이미 실행 중인 경우
-ros2 launch uav_slam slam_camera_only.launch.py decompress:=false
-```
+기존 `slam_camera_only.launch.py` 명령도 호환 별칭으로 계속 동작하지만, 새 실행
+명령과 스크립트에서는 `slam_bringup.launch.py`를 사용할 것.
 
 기본 동기화 허용치는 50 ms이고 큐 크기는 10이다. 런치에 포함된
 `rgbd_stamp_monitor`가 압축 해제된 원본 RGB/Depth 헤더를 읽어 30초 이동 구간의
@@ -167,7 +164,7 @@ ros2 launch uav_slam slam_camera_only.launch.py decompress:=false
 노드는 영상을 재발행하거나 timestamp를 변경하지 않는다.
 
 ```bash
-ros2 launch uav_slam slam_camera_only.launch.py \
+ros2 launch uav_slam slam_bringup.launch.py \
   approx_sync_max_interval:=0.05 sync_queue_size:=10
 ```
 
@@ -239,6 +236,26 @@ ros2 launch uav_aruco aruco_detector.launch.py allowed_ids:="1,2"
 
 주요 출력은 `/main/aruco/debug_image`와 `/main/aruco/poses`다.
 
+## 11. SLAM 실험 GUI
+
+맵 이름별 DB 저장, camera-only SLAM 시작/정상 종료, 실시간 로그와 odometry/loop
+closure 알림, 종료 후 map ID 분석을 한 화면에서 수행한다. `/vo/odom` 수신 상태와
+`/rtabmap/info` 통계를 같이 사용하므로 loop closure 성공·거절과 현재 map ID를
+단순 로그 문자열보다 확실하게 판별한다.
+
+```bash
+source ~/main_ws/install/setup.bash
+ros2 run slam_experiment_gui slam_experiment_gui
+```
+
+DB와 로그는 `~/main_ws/maps/<맵이름>/`에 저장된다. `rtabmap.db` 외에도 원본 ROS
+로그, 해석 이벤트 JSONL, 실행 옵션 JSON, 종료 후 DB 요약 JSON이 남는다. 같은 이름의
+DB는 기본적으로 덮어쓰지 않으며, 이어서 매핑할 때만 GUI의 기존 DB 옵션을 선택한다.
+종료 버튼은 전체 launch process group에 SIGINT를 보내므로 RTAB-Map이 DB를 정상
+저장할 때까지 기다릴 것.
+같은 이름의 DB는 자동으로 삭제하지 않으며, GUI에서 명시적으로 이어하기를 선택해야
+다시 사용할 수 있다.
+
 ## 문서 구성
 
 - **README.md** (이 문서) — 새 머신에 처음부터 재현하는 설치 가이드
@@ -262,6 +279,7 @@ main_ws/
 │   └── fastdds_shm_profile.xml          # SHM 전송 강제 + 세그먼트 8MB 프로파일
 └── src/
     ├── uav_camera_receiver/             # 압축 해제 노드 (color/depth)
-    ├── uav_slam/                        # RGB-D odometry, EKF, RTAB-Map bringup
+    ├── uav_slam/                        # Camera-only RGB-D VO, RTAB-Map bringup
+    ├── slam_experiment_gui/              # 실험 실행, 로그 해석, DB 요약 GUI
     └── uav_aruco/                       # ArUco 검출, pose/거리 발행
 ```

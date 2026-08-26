@@ -1,7 +1,7 @@
-"""Publish the static sensor TF tree from the S500 URDF (xacro).
+"""Publish the static camera TF tree from the camera-only URDF (xacro).
 
-Owns: base_link <-> {camera links/optical frames, imu_link}. Does NOT own
-odom->base_link (EKF) or map->odom (RTAB-Map).
+Owns base_link <-> camera/optical frames. Visual odometry owns
+odom -> base_link and RTAB-Map owns map -> odom.
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
@@ -13,7 +13,7 @@ from launch_ros.substitutions import FindPackageShare
 
 def generate_launch_description():
     default_urdf = PathJoinSubstitution(
-        [FindPackageShare("uav_slam"), "urdf", "s500_real.urdf.xacro"]
+        [FindPackageShare("uav_slam"), "urdf", "camera_only.urdf.xacro"]
     )
 
     model_arg = DeclareLaunchArgument(

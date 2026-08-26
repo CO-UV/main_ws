@@ -1,10 +1,7 @@
-"""Visual Odometry from RGB-D (+ optional FC IMU) -> /vo/odom.
+"""Camera-only visual odometry from registered RGB-D data.
 
-Two modes, selected by args:
-  use_imu:=true  publish_tf:=false  (default) -> drone pipeline: waits for
-      /uav/imu to init, publishes no TF (EKF owns odom->base_link).
-  use_imu:=false publish_tf:=true            -> camera-only pipeline: pure
-      visual odometry, publishes odom->base_link itself (no EKF).
+Publishes /vo/odom and owns the odom -> base_link TF. No IMU or external
+odometry filter is part of this pipeline.
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
@@ -12,14 +9,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 
-def _as_bool(context, name):
-    return LaunchConfiguration(name).perform(context).lower() == "true"
-
-
 def _make_node(context, *args, **kwargs):
-    use_imu = _as_bool(context, "use_imu")
-    publish_tf = _as_bool(context, "publish_tf")
-    process_recent_only = _as_bool(context, "always_process_most_recent_frame")
     max_interval = float(
         LaunchConfiguration("approx_sync_max_interval").perform(context)
     )
@@ -41,13 +31,12 @@ def _make_node(context, *args, **kwargs):
         "approx_sync_max_interval": max_interval,
         "topic_queue_size": topic_queue_size,
         "sync_queue_size": sync_queue_size,
-        "wait_imu_to_init": use_imu,
-        "publish_tf": publish_tf,
+        "publish_tf": True,
         # Frames arrive over WiFi in bursts (arrival gap << stamp gap), so the
         # default "keep only newest" drops intermediate frames and compares
         # non-consecutive frames -> VO can't get inliers. false = process in
         # order so tracking sees consecutive frames.
-        "always_process_most_recent_frame": process_recent_only,
+        "always_process_most_recent_frame": False,
         "Odom/Strategy": "0",
         # RTAB-Map clamps this parameter to 8, so use the real minimum instead
         # of requesting 6 and relying on a runtime correction.
@@ -64,9 +53,6 @@ def _make_node(context, *args, **kwargs):
         ("rgb/camera_info", LaunchConfiguration("camera_info_topic")),
         ("odom", "/vo/odom"),
     ]
-    if use_imu:
-        remappings.append(("imu", LaunchConfiguration("imu_topic")))
-
     return [
         Node(
             package="rtabmap_odom",
@@ -95,23 +81,6 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "camera_info_topic",
                 default_value="/main/uav/camera/color/camera_info",
-            ),
-            DeclareLaunchArgument("imu_topic", default_value="/uav/imu"),
-            DeclareLaunchArgument(
-                "use_imu",
-                default_value="true",
-                description="Wait for /uav/imu to initialize VO (drone pipeline).",
-            ),
-            DeclareLaunchArgument(
-                "publish_tf",
-                default_value="false",
-                description="Publish odom->base_link from VO (true when no EKF).",
-            ),
-            DeclareLaunchArgument(
-                "always_process_most_recent_frame",
-                default_value="true",
-                description="true=drop all but newest frame (default); false="
-                "process in order (helps when WiFi delivers frames in bursts).",
             ),
             DeclareLaunchArgument(
                 "approx_sync_max_interval",

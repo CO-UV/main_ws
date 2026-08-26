@@ -38,8 +38,6 @@ Visualization Manager:
           Value: true
         flight_controller_link:
           Value: true
-        imu_link:
-          Value: true
         camera_mount_link:
           Value: true
         uav_realsense_color_optical_frame:

@@ -1,4 +1,4 @@
-"""RTAB-Map SLAM consuming either VO or EKF odometry."""
+"""Camera-only RTAB-Map SLAM consuming /vo/odom."""
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
@@ -8,13 +8,13 @@ from launch_ros.actions import Node
 def _make_node(context, *args, **kwargs):
     delete_db = LaunchConfiguration("delete_db_on_start").perform(context)
     node_args = ["--delete_db_on_start"] if delete_db.lower() == "true" else []
-    use_imu = LaunchConfiguration("use_imu").perform(context).lower() == "true"
     max_interval = float(
         LaunchConfiguration("approx_sync_max_interval").perform(context)
     )
 
     parameters = {
         "frame_id": "base_link",
+        "database_path": LaunchConfiguration("database_path").perform(context),
         "subscribe_depth": True,
         "subscribe_rgbd": False,
         "approx_sync": True,
@@ -54,9 +54,6 @@ def _make_node(context, *args, **kwargs):
         ("rgb/camera_info", LaunchConfiguration("camera_info_topic")),
         ("odom", LaunchConfiguration("odom_topic")),
     ]
-    if use_imu:
-        remappings.append(("imu", LaunchConfiguration("imu_topic")))
-
     node = Node(
         package="rtabmap_slam",
         executable="rtabmap",
@@ -84,9 +81,7 @@ def generate_launch_description():
                 "camera_info_topic",
                 default_value="/main/uav/camera/color/camera_info",
             ),
-            DeclareLaunchArgument("odom_topic", default_value="/odometry/filtered"),
-            DeclareLaunchArgument("imu_topic", default_value="/uav/imu"),
-            DeclareLaunchArgument("use_imu", default_value="true"),
+            DeclareLaunchArgument("odom_topic", default_value="/vo/odom"),
             DeclareLaunchArgument(
                 "approx_sync_max_interval",
                 default_value="0.0",
@@ -95,6 +90,11 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument("topic_queue_size", default_value="10"),
             DeclareLaunchArgument("sync_queue_size", default_value="10"),
+            DeclareLaunchArgument(
+                "database_path",
+                default_value="~/.ros/rtabmap.db",
+                description="Absolute path of the RTAB-Map database.",
+            ),
             DeclareLaunchArgument(
                 "delete_db_on_start",
                 default_value="true",

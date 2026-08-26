@@ -37,7 +37,7 @@ VO가 발행한 `odom -> base_link` TF의 earliest stamp가 약 24.5ms 늦어서
 
 ## Verified Facts
 
-- `slam_camera_only.launch.py` 기준으로 `rgbd_odometry`가 `odom -> base_link`를 직접 발행한다.
+- 현재 `slam_bringup.launch.py` 기준으로 `rgbd_odometry`가 `odom -> base_link`를 직접 발행한다.
 - 런치 로그에서 확인된 값:
 
 ```text
@@ -54,7 +54,7 @@ frame_id = base_link
 
 ## Important Finding
 
-처음 `slam_camera_only.launch.py`를 기본값으로 띄웠을 때, 이미 Part1 압축해제 노드가
+처음 camera-only bringup을 기본값으로 띄웠을 때, 이미 Part1 압축해제 노드가
 실행 중인 상태에서 launch가 또 압축해제 노드를 띄웠다.
 
 결과:
@@ -75,7 +75,7 @@ Dropping image/scan data
 따라서 Part1이 이미 떠 있으면 camera-only SLAM은 다음처럼 실행해야 한다.
 
 ```bash
-ros2 launch uav_slam slam_camera_only.launch.py decompress:=false
+ros2 launch uav_slam slam_bringup.launch.py decompress:=false
 ```
 
 `decompress:=false`로 재실행한 뒤에는 color/depth raw image publisher count가
@@ -125,16 +125,18 @@ RGB-D SLAM mode is enabled, memory is incremental but no odometry is provided.
    RTAB-Map이 요청하는 data stamp보다 늦게 시작하거나 드문드문 발행된다.
 3. 그 결과 RTAB-Map에서 `Lookup would require extrapolation into the past`가 발생한다.
 
-## Next Things To Try
+## Follow-up Applied To The Main Bringup
 
 - 항상 Part1이 이미 실행 중이면:
 
 ```bash
-ros2 launch uav_slam slam_camera_only.launch.py decompress:=false
+ros2 launch uav_slam slam_bringup.launch.py decompress:=false
 ```
 
-- `rtabmap.launch.py`에 `approx_sync_max_interval` 명시 테스트.
-- `rgbd_odometry`의 `always_process_most_recent_frame:=false` 테스트.
+- `approx_sync_max_interval`을 VO와 RTAB-Map에 함께 전달한다.
+- `rgbd_odometry`는 `always_process_most_recent_frame=false`로 고정해 timestamp 순서대로 처리한다.
+- 압축 해제 노드는 중복/역순 프레임을 제거하고 송신 stamp를 보존한다.
+- `rgbd_stamp_monitor`가 pair rate, RGB-Depth stamp 차이와 역순 수를 보고한다.
 - VO 품질 개선:
   - 텍스처 많은 장면
   - 조명 개선

@@ -46,14 +46,6 @@
     </visual>
   </link>
 
-  <!-- Keep the FC IMU frame visible for mounting-axis verification. -->
-  <joint name="base_to_imu" type="fixed">
-    <parent link="base_link"/>
-    <child link="imu_link"/>
-    <origin xyz="0 0 0" rpy="0 0 0"/>
-  </joint>
-  <link name="imu_link"/>
-
   <joint name="base_to_camera_mount" type="fixed">
     <parent link="base_link"/>
     <child link="camera_mount_link"/>
