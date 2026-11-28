@@ -64,6 +64,7 @@ def _aruco_group(context, *args, **kwargs):
             "aruco_detector.launch.py",
             launch_arguments={
                 "marker_log_path": log_path,
+                "dictionary": LaunchConfiguration("marker_dictionary"),
                 "marker_length": LaunchConfiguration("marker_length"),
                 "allowed_ids": LaunchConfiguration("allowed_ids"),
                 "marker_roles": LaunchConfiguration("marker_roles"),
@@ -143,8 +144,13 @@ def generate_launch_description():
                 "beside database_path as aruco_markers.jsonl.",
             ),
             DeclareLaunchArgument(
+                "marker_dictionary",
+                default_value="DICT_6X6_50",
+                description="OpenCV ArUco dictionary the mission markers use.",
+            ),
+            DeclareLaunchArgument(
                 "marker_length",
-                default_value="0.181",
+                default_value="0.13",
                 description="OUTER black-border side length in metres.",
             ),
             DeclareLaunchArgument(
@@ -154,7 +160,9 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument(
                 "marker_roles",
-                default_value="1:ugv,2:survivor",
+                # Both markers are DICT_6X6_50, 0.13 m. Note the ids are the
+                # reverse of the usual convention: the vehicle is 2, not 1.
+                default_value="2:ugv,1:survivor",
                 description="ID:role pairs for the UGV and survivor markers.",
             ),
             DeclareLaunchArgument(

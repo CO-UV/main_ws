@@ -58,6 +58,10 @@ def _make_node(context, *args, **kwargs):
         package="rtabmap_slam",
         executable="rtabmap",
         name="rtabmap",
+        # Without this the node runs in the root namespace and publishes
+        # /cloud_map, /mapData and /info, which no RViz config or monitor in
+        # this workspace subscribes to. Every consumer expects /rtabmap/*.
+        namespace="rtabmap",
         output="screen",
         parameters=[parameters],
         remappings=remappings,
