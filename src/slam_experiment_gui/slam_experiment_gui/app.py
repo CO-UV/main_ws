@@ -42,6 +42,7 @@ from .db_analyzer import analyze_database
 from .event_detector import EventDetector
 from .models import RosSignal, SessionPaths, SlamEvent
 from .process_manager import SlamProcessManager
+from .rate_card import RateCard
 from .ros_monitor import RosMonitor
 from .session_manager import (
     create_session_paths,
@@ -50,14 +51,25 @@ from .session_manager import (
     workspace_from_environment,
     write_json,
 )
+from .theme import (
+    SEVERITY_COLOURS,
+    STYLESHEET,
+    TEXT_SUBTLE,
+    card_shadow,
+    repolish,
+)
+from .topic_rates import STAGES, reading
+
+#: How often the rate cards redraw. Faster than this only adds sparkline
+#: samples that carry no new shape, since the rate window itself is 3 s.
+RATE_REFRESH_MS = 500
 
 
-SEVERITY_COLORS = {
-    "info": QColor("#4aa3df"),
-    "success": QColor("#39c56b"),
-    "warning": QColor("#e5aa3d"),
-    "critical": QColor("#ef5350"),
-}
+def field_label(text: str) -> QLabel:
+    """A form caption: muted, so the value beside it carries the emphasis."""
+    label = QLabel(text)
+    label.setObjectName("fieldLabel")
+    return label
 
 
 class MapCloudViewerDialog(QDialog):
@@ -67,7 +79,7 @@ class MapCloudViewerDialog(QDialog):
         super().__init__(parent)
         self.database = database
         self.setWindowTitle("전체 Map ID RViz 설정")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(1100)
         layout = QVBoxLayout(self)
         description = QLabel(
             f"DB: {database}\n\n"
@@ -178,28 +190,45 @@ class SlamExperimentWindow(QMainWindow):
         self.no_odom_warned = False
 
         self.setWindowTitle("Camera-Only SLAM Experiment Manager")
-        self.resize(1450, 850)
+        self.resize(2740, 1700)
+        self.setStyleSheet(STYLESHEET)
         self._build_ui()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(100)
+        # Separate from the 100 ms event tick: the cards are a 500 ms readout
+        # and redrawing six sparklines ten times a second is wasted paint.
+        self.rate_timer = QTimer(self)
+        self.rate_timer.timeout.connect(self._update_rates)
+        self.rate_timer.start(RATE_REFRESH_MS)
 
     def _build_ui(self) -> None:
         root = QWidget(self)
+        root.setObjectName("page")
         layout = QVBoxLayout(root)
+        layout.setContentsMargins(36, 26, 36, 20)
+        layout.setSpacing(24)
+
+        layout.addLayout(self._build_brand_row())
+        layout.addWidget(self._build_rate_box())
 
         session_box = QGroupBox("실험 세션")
         session_layout = QGridLayout(session_box)
+        session_layout.setHorizontalSpacing(22)
+        session_layout.setVerticalSpacing(18)
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("예: yaw_test_01")
         self.name_edit.textChanged.connect(self._update_path_preview)
         self.path_label = QLabel(str(self.maps_root / "<맵이름>" / "rtabmap.db"))
+        self.path_label.setObjectName("pathLabel")
         self.path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.resume_check = QCheckBox("동일 이름의 기존 DB 이어서 사용")
         self.start_button = QPushButton("SLAM 시작")
+        self.start_button.setObjectName("primary")
         self.start_button.clicked.connect(self._start_session)
         self.stop_button = QPushButton("정상 종료")
+        self.stop_button.setObjectName("danger")
         self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self._stop_session)
         self.load_button = QPushButton("기존 맵 폴더 불러오기")
@@ -232,22 +261,24 @@ class SlamExperimentWindow(QMainWindow):
         self.nav2_plan_button.setEnabled(False)
         self.nav2_plan_button.clicked.connect(self._open_nav2_planner)
 
-        session_layout.addWidget(QLabel("맵 이름"), 0, 0)
+        session_layout.addWidget(field_label("맵 이름"), 0, 0)
         session_layout.addWidget(self.name_edit, 0, 1, 1, 3)
         session_layout.addWidget(self.start_button, 0, 4)
         session_layout.addWidget(self.stop_button, 0, 5)
         session_layout.addWidget(self.load_button, 0, 6, 1, 2)
-        session_layout.addWidget(QLabel("DB 경로"), 1, 0)
+        session_layout.addWidget(field_label("DB 경로"), 1, 0)
         session_layout.addWidget(self.path_label, 1, 1, 1, 3)
         session_layout.addWidget(self.folder_button, 1, 4)
         session_layout.addWidget(self.viewer_button, 1, 5)
         session_layout.addWidget(self.map_2p5d_button, 1, 6)
         session_layout.addWidget(self.nav2_plan_button, 1, 7)
         session_layout.addWidget(self.resume_check, 2, 1, 1, 3)
-        layout.addWidget(session_box)
+        session_layout.setColumnStretch(3, 1)
+        layout.addWidget(card_shadow(session_box))
 
         options_box = QGroupBox("실행 옵션")
         options_layout = QHBoxLayout(options_box)
+        options_layout.setSpacing(26)
         self.decompress_check = QCheckBox("압축 해제")
         self.decompress_check.setChecked(True)
         self.registration_check = QCheckBox("Depth registration")
@@ -274,29 +305,38 @@ class SlamExperimentWindow(QMainWindow):
             self.monitor_check,
         ):
             options_layout.addWidget(widget)
-        options_layout.addWidget(QLabel("Sync(s)"))
-        options_layout.addWidget(self.sync_spin)
-        options_layout.addWidget(QLabel("Queue"))
-        options_layout.addWidget(self.queue_spin)
-        options_layout.addWidget(QLabel("Reset countdown"))
-        options_layout.addWidget(self.reset_spin)
         options_layout.addStretch(1)
-        layout.addWidget(options_box)
+        options_layout.addWidget(field_label("Sync(s)"))
+        options_layout.addWidget(self.sync_spin)
+        options_layout.addWidget(field_label("Queue"))
+        options_layout.addWidget(self.queue_spin)
+        options_layout.addWidget(field_label("Reset countdown"))
+        options_layout.addWidget(self.reset_spin)
+        layout.addWidget(card_shadow(options_box))
 
-        layout.addWidget(self._build_marker_box())
+        # Side by side: both are per-run experiment settings, both are short
+        # rows with empty space to their right, and stacking them cost the
+        # log panes a whole card of height.
+        per_run = QHBoxLayout()
+        per_run.setSpacing(16)
+        per_run.addWidget(card_shadow(self._build_imu_box()))
+        per_run.addWidget(card_shadow(self._build_marker_box()), 1)
+        layout.addLayout(per_run)
 
         status_row = QHBoxLayout()
-        self.run_status = QLabel("● IDLE")
-        self.run_status.setStyleSheet("font-weight: bold; color: #888;")
+        status_row.setContentsMargins(8, 0, 8, 0)
+        status_row.setSpacing(28)
         self.elapsed_label = QLabel("실행시간 00:00")
+        self.elapsed_label.setObjectName("statChip")
         self.map_label = QLabel("현재 Map ID: -")
-        self.summary_label = QLabel("Reset 0 | Loop 0 | 경고 0")
-        self.clear_button = QPushButton("로그/이벤트 화면 지우기")
+        self.map_label.setObjectName("statChip")
+        self.summary_label = QLabel("Reset 0 · Loop 0 · 경고 0")
+        self.summary_label.setObjectName("statChipMuted")
+        self.clear_button = QPushButton("화면 지우기")
         self.clear_button.setToolTip(
             "화면만 비웁니다. 디스크의 로그와 이벤트 기록은 유지됩니다."
         )
         self.clear_button.clicked.connect(self._clear_display)
-        status_row.addWidget(self.run_status)
         status_row.addWidget(self.elapsed_label)
         status_row.addWidget(self.map_label)
         status_row.addStretch(1)
@@ -310,19 +350,22 @@ class SlamExperimentWindow(QMainWindow):
         self.log_view.document().setMaximumBlockCount(7000)
         fixed_font = QFont("Monospace")
         fixed_font.setStyleHint(QFont.TypeWriter)
+        fixed_font.setPointSize(19)
         self.log_view.setFont(fixed_font)
 
         self.event_view = QTreeWidget()
         self.event_view.setHeaderLabels(["시각", "등급", "이벤트", "설명"])
-        self.event_view.setColumnWidth(0, 95)
-        self.event_view.setColumnWidth(1, 70)
-        self.event_view.setColumnWidth(2, 230)
+        self.event_view.setColumnWidth(0, 165)
+        self.event_view.setColumnWidth(1, 170)
+        self.event_view.setColumnWidth(2, 600)
         self.event_view.setAlternatingRowColors(True)
+        self.event_view.setRootIsDecorated(False)
         splitter.addWidget(self._labeled_panel("원본 ROS 로그", self.log_view))
         splitter.addWidget(
             self._labeled_panel("해석된 SLAM 이벤트", self.event_view)
         )
-        splitter.setSizes([850, 600])
+        splitter.setSizes([980, 1620])
+        splitter.setChildrenCollapsible(False)
         layout.addWidget(splitter, 1)
 
         self.setCentralWidget(root)
@@ -331,15 +374,68 @@ class SlamExperimentWindow(QMainWindow):
             "맵 이름을 입력해 SLAM을 시작하거나 기존 맵 폴더를 불러오세요."
         )
 
+    def _build_brand_row(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setContentsMargins(8, 0, 8, 0)
+        row.setSpacing(20)
+        title = QLabel("CAMERA-ONLY SLAM")
+        title.setStyleSheet(
+            "font-size: 46px; font-weight: 800; color: #3182F6;"
+        )
+        subtitle = QLabel("EXPERIMENT MANAGER")
+        subtitle.setStyleSheet(
+            f"font-size: 24px; font-weight: 800; letter-spacing: 3px;"
+            f" color: {TEXT_SUBTLE};"
+        )
+        # The pill carries the run state. It used to be a coloured dot and a
+        # word in the status strip, below three cards and a form, where it was
+        # the last thing read; at the top it is the first.
+        self.run_status = QLabel("● IDLE")
+        self.run_status.setObjectName("pill")
+        self.run_status.setProperty("tone", "idle")
+        row.addWidget(title)
+        row.addWidget(subtitle, 0, Qt.AlignBottom)
+        row.addStretch(1)
+        row.addWidget(self.run_status)
+        return row
+
+    def _build_rate_box(self) -> QGroupBox:
+        """A card per pipeline stage, in the order data flows through it.
+
+        Reading left to right, the first card at zero is the stage to fix:
+        everything upstream of it is arriving and everything downstream is
+        starved. That ordering is the whole point of showing six rates
+        instead of one health light.
+        """
+        box = QGroupBox("파이프라인 수신 상태")
+        row = QHBoxLayout(box)
+        row.setSpacing(16)
+        self.rate_cards = {}
+        for stage in STAGES:
+            card = RateCard(stage)
+            self.rate_cards[stage.key] = card
+            row.addWidget(card, 1)
+        return card_shadow(box)
+
     @staticmethod
     def _labeled_panel(title: str, child: QWidget) -> QWidget:
         panel = QWidget()
         layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
         label = QLabel(title)
-        label.setStyleSheet("font-weight: bold;")
+        label.setObjectName("panelTitle")
         layout.addWidget(label)
         layout.addWidget(child)
         return panel
+
+    def _update_rates(self) -> None:
+        for key, (hz, seen) in self.ros_monitor.rate_snapshot().items():
+            card = self.rate_cards.get(key)
+            if card is None:
+                continue
+            value, state, tone = reading(hz, seen)
+            card.set_reading(value, state, tone, sample=hz)
 
     def _update_path_preview(self, text: str) -> None:
         name = text.strip() or "<맵이름>"
@@ -411,6 +507,10 @@ class SlamExperimentWindow(QMainWindow):
 
             self.detector = EventDetector()
             self.ros_monitor.reset_session()
+            # The whole pipeline restarts with the launch, decompressor
+            # included, so the previous run's traces describe nothing.
+            for card in self.rate_cards.values():
+                card.reset()
             self.event_counts.clear()
             self.event_view.clear()
             self.log_view.clear()
@@ -438,6 +538,86 @@ class SlamExperimentWindow(QMainWindow):
                 self.event_handle = None
             QMessageBox.critical(self, "시작 실패", str(error))
 
+    def _build_imu_box(self) -> QGroupBox:
+        """The IMU is an experiment axis, so it gets its own switch.
+
+        Two independent mechanisms hang off these two widgets, and the whole
+        point of putting them on screen is being able to run them apart:
+
+          * the checkbox makes visual odometry wait for the IMU and start
+            its odom frame levelled, instead of inheriting whatever attitude
+            the vehicle held at the first frame,
+          * sigma adds a gravity constraint to every node of the pose graph,
+            so a rotation error is pulled back continuously rather than only
+            at startup. Zero turns that half off and leaves the first.
+
+        Gravity fixes roll and pitch. Yaw has no gravity reference, so a
+        heading error survives both of these untouched.
+        """
+        box = QGroupBox("IMU / 중력")
+        row = QHBoxLayout(box)
+        row.setSpacing(18)
+
+        self.imu_check = QCheckBox("IMU 사용")
+        self.imu_check.setChecked(True)
+        self.imu_check.setToolTip(
+            "FC IMU(/uav/imu)를 중력 기준으로 사용합니다. 자세·각속도만 쓰고 "
+            "가속도는 융합하지 않으므로 위치 추정에는 관여하지 않습니다.\n\n"
+            "끄면 종전 camera-only 동작과 완전히 동일합니다."
+        )
+        self.imu_check.toggled.connect(self._imu_toggled)
+
+        self.gravity_sigma_spin = QDoubleSpinBox()
+        self.gravity_sigma_spin.setRange(0.0, 1.0)
+        self.gravity_sigma_spin.setDecimals(2)
+        self.gravity_sigma_spin.setSingleStep(0.05)
+        self.gravity_sigma_spin.setValue(0.30)
+        self.gravity_sigma_spin.setToolTip(
+            "그래프 최적화가 수평을 얼마나 강하게 유지할지. 작을수록 강합니다.\n"
+            "RTAB-Map 권장 범위 0.1~0.3, 기본 0.3.\n"
+            "0이면 그래프 중력 구속만 끄고 VO 수평 초기화는 남습니다."
+        )
+        self.gravity_sigma_spin.valueChanged.connect(self._update_imu_summary)
+
+        self.imu_summary = QLabel("")
+        self.imu_summary.setObjectName("fieldLabel")
+
+        row.addWidget(self.imu_check)
+        row.addWidget(field_label("중력 구속 σ"))
+        row.addWidget(self.gravity_sigma_spin)
+        row.addWidget(self.imu_summary)
+        row.addStretch(1)
+        self._imu_toggled(True)
+        return box
+
+    def _imu_toggled(self, enabled: bool) -> None:
+        self.gravity_sigma_spin.setEnabled(enabled)
+        self._update_imu_summary()
+
+    def _update_imu_summary(self) -> None:
+        """Spell out which of the two mechanisms this combination runs.
+
+        Three switch positions produce three genuinely different runs, and
+        which one you are about to record is not obvious from a checkbox and
+        a number.
+        """
+        if not self.imu_check.isChecked():
+            text = "→ 카메라 전용 (종전 동작)"
+        elif self.gravity_sigma_spin.value() <= 0.0:
+            text = "→ VO 수평 초기화만, 그래프 구속 없음"
+        else:
+            text = "→ VO 수평 초기화 + 그래프 중력 구속"
+        self.imu_summary.setText(text)
+
+    def _imu_arguments(self):
+        """Launch arguments for this run's gravity configuration."""
+        if not self.imu_check.isChecked():
+            return ["imu:=false"]
+        return [
+            "imu:=true",
+            f"gravity_sigma:={self.gravity_sigma_spin.value():.2f}",
+        ]
+
     def _build_marker_box(self) -> QGroupBox:
         """Marker identity has to be set per mission, so it belongs on screen.
 
@@ -447,6 +627,7 @@ class SlamExperimentWindow(QMainWindow):
         """
         box = QGroupBox("ArUco 마커")
         row = QHBoxLayout(box)
+        row.setSpacing(18)
 
         self.aruco_check = QCheckBox("검출 실행")
         self.aruco_check.setChecked(True)
@@ -498,17 +679,17 @@ class SlamExperimentWindow(QMainWindow):
         )
 
         self.marker_warning = QLabel("")
-        self.marker_warning.setStyleSheet("color: #ef5350; font-weight: bold;")
+        self.marker_warning.setObjectName("warning")
 
         row.addWidget(self.aruco_check)
-        row.addWidget(QLabel("UGV ID"))
+        row.addWidget(field_label("UGV ID"))
         row.addWidget(self.ugv_id_spin)
-        row.addWidget(QLabel("조난자 ID"))
+        row.addWidget(field_label("조난자 ID"))
         row.addWidget(self.survivor_id_spin)
         row.addWidget(self.marker_restrict_check)
-        row.addWidget(QLabel("마커 한 변"))
+        row.addWidget(field_label("마커 한 변"))
         row.addWidget(self.marker_length_spin)
-        row.addWidget(QLabel("확정 시간"))
+        row.addWidget(field_label("확정 시간"))
         row.addWidget(self.marker_hold_spin)
         row.addWidget(self.marker_warning)
         row.addStretch(1)
@@ -570,7 +751,7 @@ class SlamExperimentWindow(QMainWindow):
             f"approx_sync_max_interval:={self.sync_spin.value():.3f}",
             f"sync_queue_size:={self.queue_spin.value()}",
             f"odom_reset_countdown:={self.reset_spin.value()}",
-        ] + self._marker_arguments()
+        ] + self._imu_arguments() + self._marker_arguments()
 
     def _stop_session(self) -> None:
         if not self.process_manager.running:
@@ -724,11 +905,13 @@ class SlamExperimentWindow(QMainWindow):
 
     def _emit_event(self, event: SlamEvent) -> None:
         self.event_counts[event.kind] += 1
-        clock = event.timestamp.split("T")[-1][:12]
+        # Seconds resolution on screen. The millisecond precision is kept
+        # in the events JSONL, where it is actually used for correlation.
+        clock = event.timestamp.split("T")[-1][:8]
         item = QTreeWidgetItem(
             [clock, event.severity.upper(), event.title, event.detail]
         )
-        color = SEVERITY_COLORS.get(event.severity, QColor("#aaaaaa"))
+        color = SEVERITY_COLOURS.get(event.severity, QColor(TEXT_SUBTLE))
         for column in range(4):
             item.setForeground(column, color)
         item.setToolTip(3, event.raw or event.detail)
@@ -810,12 +993,14 @@ class SlamExperimentWindow(QMainWindow):
             }
         )
         self.summary_label.setText(
-            f"Reset {resets} | Loop {loops} | 경고 {warnings}"
+            f"Reset {resets} · Loop {loops} · 경고 {warnings}"
         )
 
     def _set_running_ui(self, running: bool) -> None:
         # Marker settings only take effect at launch, so freeze them while a
         # run owns them; the warning check owns the start button.
+        self.imu_check.setEnabled(not running)
+        self._imu_toggled(self.imu_check.isChecked() and not running)
         self.aruco_check.setEnabled(not running)
         self._aruco_toggled(self.aruco_check.isChecked() and not running)
         self._update_marker_warning()
@@ -842,10 +1027,11 @@ class SlamExperimentWindow(QMainWindow):
         )
         if running:
             self.run_status.setText("● RUNNING")
-            self.run_status.setStyleSheet("font-weight: bold; color: #39c56b;")
+            self.run_status.setProperty("tone", "live")
         else:
             self.run_status.setText("● IDLE")
-            self.run_status.setStyleSheet("font-weight: bold; color: #888;")
+            self.run_status.setProperty("tone", "idle")
+        repolish(self.run_status)
 
     def _open_folder(self) -> None:
         if self.session:
@@ -953,6 +1139,7 @@ class SlamExperimentWindow(QMainWindow):
             )
             event.ignore()
             return
+        self.rate_timer.stop()
         self.ros_monitor.shutdown()
         event.accept()
 
