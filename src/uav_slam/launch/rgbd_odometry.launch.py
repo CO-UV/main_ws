@@ -1,7 +1,14 @@
-"""Camera-only visual odometry from registered RGB-D data.
+"""Visual odometry from registered RGB-D data, initialised against gravity.
 
-Publishes /vo/odom and owns the odom -> base_link TF. No IMU or external
-odometry filter is part of this pipeline.
+Publishes /vo/odom and owns the odom -> base_link TF. No external odometry
+filter is part of this pipeline: the IMU is used only to decide which way is
+down, never to estimate position.
+
+With imu:=true the node waits for /uav/imu before it starts and aligns the
+odom frame with gravity. Without it, odom inherits whatever attitude the
+vehicle happened to hold at the first frame, and keeps it for the whole run -
+measured at 4.6 to 32 degrees of floor tilt across recent flights, and it is
+re-rolled from scratch on every odometry reset.
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
@@ -21,6 +28,9 @@ def _make_node(context, *args, **kwargs):
     )
     reset_countdown = int(
         LaunchConfiguration("odom_reset_countdown").perform(context)
+    )
+    use_imu = (
+        LaunchConfiguration("imu").perform(context).lower() == "true"
     )
 
     params = {
@@ -46,6 +56,12 @@ def _make_node(context, *args, **kwargs):
         # stream can arrive in short bursts.
         "Odom/ResetCountdown": str(reset_countdown),
     }
+    if use_imu:
+        # Hold initialisation until an IMU sample has fixed the gravity
+        # direction, so odom starts level instead of tilted by however the
+        # vehicle was sitting. This also re-runs after an odometry reset,
+        # which is where the worst tilts came from.
+        params["wait_imu_to_init"] = True
 
     remappings = [
         ("rgb/image", LaunchConfiguration("rgb_topic")),
@@ -53,6 +69,8 @@ def _make_node(context, *args, **kwargs):
         ("rgb/camera_info", LaunchConfiguration("camera_info_topic")),
         ("odom", "/vo/odom"),
     ]
+    if use_imu:
+        remappings.append(("imu", LaunchConfiguration("imu_topic")))
     return [
         Node(
             package="rtabmap_odom",
@@ -93,6 +111,16 @@ def generate_launch_description():
                 "odom_reset_countdown",
                 default_value="3",
                 description="Consecutive VO failures before automatic reset.",
+            ),
+            DeclareLaunchArgument(
+                "imu",
+                default_value="true",
+                description="Wait for the IMU and start odom gravity-aligned.",
+            ),
+            DeclareLaunchArgument(
+                "imu_topic",
+                default_value="/uav/imu",
+                description="FC IMU. Its frame_id must exist in the URDF.",
             ),
             OpaqueFunction(function=_make_node),
         ]

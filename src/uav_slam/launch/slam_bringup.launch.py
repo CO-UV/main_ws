@@ -4,7 +4,12 @@ Pipeline: decompress -> static camera TF -> depth registration -> timestamp
 monitor -> visual odometry -> RTAB-Map -> ArUco detection -> optional RViz.
 
 Visual odometry publishes /vo/odom and owns odom -> base_link. RTAB-Map
-consumes /vo/odom and owns map -> odom. No IMU or EKF is used.
+consumes /vo/odom and owns map -> odom.
+
+The FC IMU is used for gravity only -- odometry starts levelled and the pose
+graph is optimised without losing level. It never contributes position: the
+accelerometer is not fused, and no EKF takes part. Pass imu:=false for a
+camera-only run.
 
 ArUco detection runs as an independent consumer of the color stream and the
 TF tree; it publishes no transforms, so it cannot perturb odometry or mapping.
@@ -13,6 +18,7 @@ Confirmed markers are appended next to the RTAB-Map database.
     ros2 launch uav_slam slam_bringup.launch.py
     ros2 launch uav_slam slam_bringup.launch.py decompress:=false
     ros2 launch uav_slam slam_bringup.launch.py aruco:=false
+    ros2 launch uav_slam slam_bringup.launch.py imu:=false
 """
 from pathlib import Path
 
@@ -105,6 +111,23 @@ def generate_launch_description():
                 "stamp_monitor",
                 default_value="true",
                 description="Report rolling RGB-depth timestamp statistics.",
+            ),
+            DeclareLaunchArgument(
+                "imu",
+                default_value="true",
+                description="Use the FC IMU for gravity. Odometry starts "
+                "levelled and the pose graph is held level; set false for a "
+                "camera-only run.",
+            ),
+            DeclareLaunchArgument(
+                "imu_topic",
+                default_value="/uav/imu",
+                description="FC IMU topic.",
+            ),
+            DeclareLaunchArgument(
+                "gravity_sigma",
+                default_value="0.3",
+                description="How hard the graph is held level; 0 disables.",
             ),
             DeclareLaunchArgument(
                 "approx_sync_max_interval",
@@ -215,6 +238,8 @@ def generate_launch_description():
                     "odom_reset_countdown": LaunchConfiguration(
                         "odom_reset_countdown"
                     ),
+                    "imu": LaunchConfiguration("imu"),
+                    "imu_topic": LaunchConfiguration("imu_topic"),
                 },
             ),
             _include(
@@ -231,6 +256,9 @@ def generate_launch_description():
                     ),
                     "topic_queue_size": "10",
                     "sync_queue_size": LaunchConfiguration("sync_queue_size"),
+                    "imu": LaunchConfiguration("imu"),
+                    "imu_topic": LaunchConfiguration("imu_topic"),
+                    "gravity_sigma": LaunchConfiguration("gravity_sigma"),
                 },
             ),
             OpaqueFunction(

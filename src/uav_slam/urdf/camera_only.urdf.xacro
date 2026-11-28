@@ -32,6 +32,40 @@
     </visual>
   </link>
 
+  <!--
+    The FC IMU, as /uav/imu reports itself (frame_id: imu_link). Nothing
+    consumed the IMU before, so this frame was simply missing; a consumer
+    would have found no transform at all.
+
+    The rotation is the measured mounting error of the board, not a nominal
+    value. Procedure, on a level floor with the vehicle untouched:
+
+      * 3904 stationary samples give roll +3.301 deg, pitch -0.251 deg from
+        the gravity vector, consistent to 0.02 deg across eight sub-windows.
+      * Rotated 173.5 deg in yaw on the same spot, roll reads +3.278 deg -
+        it does NOT flip sign, so the tilt is fixed in the body and belongs
+        to the board, not to the floor. Decomposing the pair leaves the
+        floor contributing 0.011 deg roll and -0.019 deg pitch.
+
+    So: roll +3.290 deg, pitch -0.232 deg. This matters because gravity
+    constraints take "down" from this frame. Declaring rpy="0 0 0" would put
+    a 3.3 deg roll into every map, which is larger than the error the IMU is
+    being added to remove.
+
+    The accelerometer reads +9.79 on z when level, so the bridge already
+    hands over REP-103 FLU and no axis flip is needed here. Yaw is left at 0:
+    the IMU's own yaw is referenced to magnetic north, and nothing in this
+    pipeline consumes it.
+
+    Re-measure after any crash or FC remount.
+  -->
+  <joint name="base_to_imu" type="fixed">
+    <parent link="base_link"/>
+    <child link="imu_link"/>
+    <origin xyz="0 0 0" rpy="0.05742 -0.00405 0"/>
+  </joint>
+  <link name="imu_link"/>
+
   <!-- Battery sits between the FC (top) and the camera (bottom). Visual only. -->
   <!-- TODO: replace box size and z offset with the measured LiPo dimensions. -->
   <joint name="base_to_battery" type="fixed">
