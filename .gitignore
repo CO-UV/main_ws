@@ -10,3 +10,6 @@ maps/
 
 # Recorded sensor data (hundreds of MB per session)
 bags/
+# Mission runs: each carries its own bag plus the map and navigation
+# products rebuilt from it. 81 GB as of this commit.
+missions/
