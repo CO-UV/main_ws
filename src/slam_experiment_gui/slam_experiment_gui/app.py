@@ -72,6 +72,28 @@ def field_label(text: str) -> QLabel:
     return label
 
 
+def reset_countdown_spin() -> QSpinBox:
+    """Consecutive VO failures tolerated before odometry resets.
+
+    The range starts at 0, which is RTAB-Map's own default and could not be
+    asked for here before. A diagnostic run wants it; a mission does not,
+    and the tooltip says why.
+    """
+    spin = QSpinBox()
+    spin.setRange(0, 100)
+    spin.setValue(10)
+    spin.setToolTip(
+        "연속 등록 실패가 이 횟수에 닿으면 odometry를 reset합니다. "
+        "reset은 map_id를 쪼개지만 매핑은 계속됩니다.\n\n"
+        "회복되는 실패는 3~4프레임 안에 돌아오고 그 이상은 돌아오지 "
+        "않으므로, 10이면 이미 충분히 기다립니다.\n\n"
+        "0 = reset 안 함. 한 번 추적을 잃으면 그 비행 내내 죽습니다 "
+        "(같은 bag 재생에서 2.5초 만에 죽고 남은 58초를 전부 잃었습니다). "
+        "진단 목적으로만 쓰세요."
+    )
+    return spin
+
+
 class MapCloudViewerDialog(QDialog):
     """Settings used when exporting all map IDs to RViz."""
 
@@ -295,9 +317,7 @@ class SlamExperimentWindow(QMainWindow):
         self.queue_spin = QSpinBox()
         self.queue_spin.setRange(2, 100)
         self.queue_spin.setValue(10)
-        self.reset_spin = QSpinBox()
-        self.reset_spin.setRange(1, 100)
-        self.reset_spin.setValue(10)
+        self.reset_spin = reset_countdown_spin()
         for widget in (
             self.decompress_check,
             self.registration_check,

@@ -154,7 +154,9 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "odom_reset_countdown",
                 default_value="10",
-                description="Consecutive VO failures before automatic reset.",
+                description="Consecutive VO failures before automatic reset. "
+                "0 disables it, which strands odometry on the first real "
+                "loss.",
             ),
             DeclareLaunchArgument(
                 "database_path",

@@ -111,8 +111,16 @@ def _make_node(context, *args, **kwargs):
         # 0.75 the recording maps as a single map_id with no split, and all
         # three cost the same 34 ms per frame.
         "Vis/CorNNDR": cor_nndr,
-        # Camera-only bringup uses a longer grace period because its depth
-        # stream can arrive in short bursts.
+        # Failures that recover do so within three or four frames; past that
+        # they never come back. Replaying one recording with the reset
+        # disabled, odometry died 2.5 s in and stayed dead for the remaining
+        # 58 s -- 5 nodes against 119 with the reset on -- because the local
+        # map freezes where tracking was lost and only re-registers if the
+        # camera returns there. So this is a safety net, not a tuning knob:
+        # 10 already waits well past any recovery that was going to happen,
+        # and raising it only spends longer dead. The previous default of 3
+        # was under the natural recovery length and converted recoverable
+        # failures into map splits.
         "Odom/ResetCountdown": str(reset_countdown),
     }
     if use_imu:
@@ -168,8 +176,10 @@ def generate_launch_description():
             DeclareLaunchArgument("sync_queue_size", default_value="5"),
             DeclareLaunchArgument(
                 "odom_reset_countdown",
-                default_value="3",
-                description="Consecutive VO failures before automatic reset.",
+                default_value="10",
+                description="Consecutive VO failures before automatic reset. "
+                "0 disables it, which strands odometry on the first real "
+                "loss.",
             ),
             DeclareLaunchArgument(
                 "cor_nndr",

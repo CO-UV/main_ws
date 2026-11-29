@@ -12,7 +12,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 QtWidgets = pytest.importorskip("PyQt5.QtWidgets")
 
-from slam_experiment_gui.app import SlamExperimentWindow  # noqa: E402
+from slam_experiment_gui.app import (  # noqa: E402
+    SlamExperimentWindow, reset_countdown_spin,
+)
 
 
 @pytest.fixture(scope="module")
@@ -117,8 +119,7 @@ class _LaunchHarness(_Harness):
         self.sync_spin.setValue(0.05)
         self.queue_spin = QtWidgets.QSpinBox()
         self.queue_spin.setValue(10)
-        self.reset_spin = QtWidgets.QSpinBox()
-        self.reset_spin.setValue(10)
+        self.reset_spin = reset_countdown_spin()
 
 
 def test_the_full_launch_command_carries_the_gravity_settings(qt_app, tmp_path):
@@ -141,3 +142,16 @@ def test_a_camera_only_run_passes_imu_false(qt_app, tmp_path):
 
     assert "imu:=false" in arguments
     assert not any(item.startswith("gravity_sigma:=") for item in arguments)
+
+
+def test_the_reset_countdown_can_be_set_to_zero(qt_app):
+    """0 is RTAB-Map's own default and the range used to start at 1.
+
+    It disables the automatic reset, which a diagnostic run wants to ask
+    for; the tooltip carries the warning that it strands odometry.
+    """
+    gui = _LaunchHarness()
+    assert gui.reset_spin.minimum() == 0
+    gui.reset_spin.setValue(0)
+    assert gui.reset_spin.value() == 0
+    assert "0 = reset 안 함" in gui.reset_spin.toolTip()
