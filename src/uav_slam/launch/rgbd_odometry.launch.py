@@ -32,6 +32,7 @@ def _make_node(context, *args, **kwargs):
     use_imu = (
         LaunchConfiguration("imu").perform(context).lower() == "true"
     )
+    feature_type = LaunchConfiguration("feature_type").perform(context)
 
     params = {
         "frame_id": "base_link",
@@ -52,6 +53,32 @@ def _make_node(context, *args, **kwargs):
         # of requesting 6 and relying on a runtime correction.
         "Vis/MinInliers": "8",
         "Vis/MaxFeatures": "1000",
+        # GFTT/ORB by default: the ORB descriptor orients itself from the
+        # patch, so matching already survives the vehicle yawing. What GFTT
+        # has no answer for is scale -- it runs on one image level, and a
+        # drone changing altitude sees the same corner at a different size.
+        # Full ORB (2) adds a pyramid, SIFT (1) handles scale best and costs
+        # the most time per frame. Exposed so the three can be compared on
+        # one recording rather than by editing this file.
+        "Vis/FeatureType": feature_type,
+        # Frame-to-map keeps a rolling map of words to register against, so
+        # its size is how long a thin stretch of scene VO can coast over. At
+        # the default 2000 a few sparse frames starve it even though the
+        # inlier floor is already at the minimum RTAB-Map allows. Doubling it
+        # buys memory of further back; it costs registration time per frame,
+        # which matters here because the link only delivers ~15 Hz anyway.
+        "OdomF2M/MaxSize": "4000",
+        # Correspondences are searched this far (pixels) from where the
+        # motion guess puts them. Frames reach this machine in WiFi bursts
+        # and some are dropped outright, so consecutive processed frames can
+        # be further apart than the guess expects, and at 40 px the true
+        # match falls outside the window and the frame registers as a
+        # failure that has nothing to do with texture.
+        "Vis/CorGuessWinSize": "60",
+        # Average the recent velocity instead of taking the last transform
+        # alone. The same bursty arrival makes a single-step guess jump
+        # around; this steadies what CorGuessWinSize is searching around.
+        "Odom/GuessSmoothingDelay": "0.15",
         # Camera-only bringup uses a longer grace period because its depth
         # stream can arrive in short bursts.
         "Odom/ResetCountdown": str(reset_countdown),
@@ -111,6 +138,12 @@ def generate_launch_description():
                 "odom_reset_countdown",
                 default_value="3",
                 description="Consecutive VO failures before automatic reset.",
+            ),
+            DeclareLaunchArgument(
+                "feature_type",
+                default_value="8",
+                description="Vis/FeatureType: 8=GFTT/ORB (default), "
+                "2=ORB, 1=SIFT. Higher scale tolerance costs frame time.",
             ),
             DeclareLaunchArgument(
                 "imu",
