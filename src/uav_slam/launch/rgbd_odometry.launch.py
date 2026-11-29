@@ -33,6 +33,7 @@ def _make_node(context, *args, **kwargs):
         LaunchConfiguration("imu").perform(context).lower() == "true"
     )
     feature_type = LaunchConfiguration("feature_type").perform(context)
+    cor_nndr = LaunchConfiguration("cor_nndr").perform(context)
 
     params = {
         "frame_id": "base_link",
@@ -61,13 +62,16 @@ def _make_node(context, *args, **kwargs):
         # the most time per frame. Exposed so the three can be compared on
         # one recording rather than by editing this file.
         "Vis/FeatureType": feature_type,
-        # Frame-to-map keeps a rolling map of words to register against, so
-        # its size is how long a thin stretch of scene VO can coast over. At
-        # the default 2000 a few sparse frames starve it even though the
-        # inlier floor is already at the minimum RTAB-Map allows. Doubling it
-        # buys memory of further back; it costs registration time per frame,
-        # which matters here because the link only delivers ~15 Hz anyway.
-        "OdomF2M/MaxSize": "4000",
+        # OdomF2M/MaxSize is left at the default 2000. Raising it to 4000 to
+        # carry VO over thin stretches of scene was measured and backfired:
+        # registration time per frame went 41 -> 53 ms against a ~77 ms frame
+        # interval, taking occupancy from 53% to 69% and to 92% on the worst
+        # run. VO then fell behind the bursty link, the frames it did process
+        # sat further apart (127 ms before a failure against 77 ms before a
+        # good one), and the correspondence fell outside the guess window. It
+        # caused the failures it was meant to absorb. Do not raise it again
+        # without first getting registration time down.
+        #
         # Correspondences are searched this far (pixels) from where the
         # motion guess puts them. Frames reach this machine in WiFi bursts
         # and some are dropped outright, so consecutive processed frames can
@@ -79,6 +83,34 @@ def _make_node(context, *args, **kwargs):
         # alone. The same bursty arrival makes a single-step guess jump
         # around; this steadies what CorGuessWinSize is searching around.
         "Odom/GuessSmoothingDelay": "0.15",
+        # Ratio between the best and second-best descriptor distance a match
+        # must beat to be kept. Lower is stricter.
+        #
+        # Odometry was not running out of features, it was matching the wrong
+        # ones. Across 815 registration failures the matcher had found a
+        # median of 72 candidate pairs and geometry kept a median of zero of
+        # them; 72% of failures happened on 50 or more candidates and only
+        # 10% on fewer than 20. Entering a failure the inlier count goes
+        # 143 -> 111 -> 87 -> 59 -> 0, and the frame before the failure was
+        # never once below the threshold of 8. It does not run down to the
+        # threshold, it collapses - which is what a scene of near-identical
+        # cones and repeating ground texture does to a descriptor.
+        #
+        # Replaying one 64 s recording three times, so the input is the same
+        # in every run, with the repeat in brackets:
+        #
+        #   0.70   failures 9.5%   resets 30        maps 3
+        #   0.75   failures 0.6%   resets  4 (3)    maps 1 (1)
+        #   0.80   failures 8.4%   resets 37 (56)   maps 4 (2)
+        #
+        # 0.80 lets ambiguous pairs in and they outvote the true ones in
+        # RANSAC. 0.70 throws away the good ones with them: a quarter of its
+        # failures had fewer than 20 candidates at all, successful frames
+        # kept 95 inliers against 141, and it processed half as many frames
+        # because every reset stops to re-initialise against the IMU. At
+        # 0.75 the recording maps as a single map_id with no split, and all
+        # three cost the same 34 ms per frame.
+        "Vis/CorNNDR": cor_nndr,
         # Camera-only bringup uses a longer grace period because its depth
         # stream can arrive in short bursts.
         "Odom/ResetCountdown": str(reset_countdown),
@@ -138,6 +170,13 @@ def generate_launch_description():
                 "odom_reset_countdown",
                 default_value="3",
                 description="Consecutive VO failures before automatic reset.",
+            ),
+            DeclareLaunchArgument(
+                "cor_nndr",
+                default_value="0.75",
+                description="Vis/CorNNDR. Lower is stricter about ambiguous "
+                "descriptor matches. 0.8 is the RTAB-Map default; 0.75 was "
+                "measured best on a replayed recording.",
             ),
             DeclareLaunchArgument(
                 "feature_type",

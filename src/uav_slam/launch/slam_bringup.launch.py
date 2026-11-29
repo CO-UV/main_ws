@@ -113,6 +113,17 @@ def generate_launch_description():
                 description="Report rolling RGB-depth timestamp statistics.",
             ),
             DeclareLaunchArgument(
+                "cor_nndr",
+                default_value="0.75",
+                description="Vis/CorNNDR: lower rejects more ambiguous "
+                "descriptor matches. RTAB-Map default is 0.8.",
+            ),
+            DeclareLaunchArgument(
+                "feature_type",
+                default_value="8",
+                description="Vis/FeatureType: 8=GFTT/ORB, 2=ORB, 1=SIFT.",
+            ),
+            DeclareLaunchArgument(
                 "imu",
                 default_value="true",
                 description="Use the FC IMU for gravity. Odometry starts "
@@ -240,6 +251,8 @@ def generate_launch_description():
                     ),
                     "imu": LaunchConfiguration("imu"),
                     "imu_topic": LaunchConfiguration("imu_topic"),
+                    "cor_nndr": LaunchConfiguration("cor_nndr"),
+                    "feature_type": LaunchConfiguration("feature_type"),
                 },
             ),
             _include(
