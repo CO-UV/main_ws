@@ -34,6 +34,7 @@ def _make_node(context, *args, **kwargs):
     )
     feature_type = LaunchConfiguration("feature_type").perform(context)
     cor_nndr = LaunchConfiguration("cor_nndr").perform(context)
+    odom_strategy = LaunchConfiguration("odom_strategy").perform(context)
 
     params = {
         "frame_id": "base_link",
@@ -49,7 +50,19 @@ def _make_node(context, *args, **kwargs):
         # non-consecutive frames -> VO can't get inliers. false = process in
         # order so tracking sees consecutive frames.
         "always_process_most_recent_frame": False,
-        "Odom/Strategy": "0",
+        # 0=Frame-to-Map, 1=Frame-to-Frame. The other thirteen values the
+        # parameter advertises are stubs in this build -- every one of them
+        # raises "RTAB-Map is not built with X support" -- so these two are
+        # the whole choice.
+        #
+        # F2M registers against a rolling map of words accumulated from
+        # several keyframes, which is steadier and drifts less, and is why
+        # it is the default. Its cost is the registration time, and the
+        # local map freezing where tracking was lost. F2F compares against
+        # the previous keyframe alone: far cheaper and with nothing to
+        # freeze, but every frame's error accumulates with no older
+        # observation to pull it back, so it leans on loop closure.
+        "Odom/Strategy": odom_strategy,
         # RTAB-Map clamps this parameter to 8, so use the real minimum instead
         # of requesting 6 and relying on a runtime correction.
         "Vis/MinInliers": "8",
@@ -180,6 +193,12 @@ def generate_launch_description():
                 description="Consecutive VO failures before automatic reset. "
                 "0 disables it, which strands odometry on the first real "
                 "loss.",
+            ),
+            DeclareLaunchArgument(
+                "odom_strategy",
+                default_value="0",
+                description="Odom/Strategy: 0=Frame-to-Map, 1=Frame-to-"
+                "Frame. Everything else is a stub in this build.",
             ),
             DeclareLaunchArgument(
                 "cor_nndr",

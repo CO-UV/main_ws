@@ -113,6 +113,11 @@ def generate_launch_description():
                 description="Report rolling RGB-depth timestamp statistics.",
             ),
             DeclareLaunchArgument(
+                "odom_strategy",
+                default_value="0",
+                description="Odom/Strategy: 0=Frame-to-Map, 1=Frame-to-Frame.",
+            ),
+            DeclareLaunchArgument(
                 "cor_nndr",
                 default_value="0.75",
                 description="Vis/CorNNDR: lower rejects more ambiguous "
@@ -254,6 +259,7 @@ def generate_launch_description():
                     "imu": LaunchConfiguration("imu"),
                     "imu_topic": LaunchConfiguration("imu_topic"),
                     "cor_nndr": LaunchConfiguration("cor_nndr"),
+                    "odom_strategy": LaunchConfiguration("odom_strategy"),
                     "feature_type": LaunchConfiguration("feature_type"),
                 },
             ),
