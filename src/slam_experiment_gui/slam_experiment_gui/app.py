@@ -641,9 +641,17 @@ class SlamExperimentWindow(QMainWindow):
     def _build_marker_box(self) -> QGroupBox:
         """Marker identity has to be set per mission, so it belongs on screen.
 
-        The launch defaults are placeholders: run with the wrong IDs and every
-        marker is stored with role "unknown", which no downstream step can
-        recover because the role is what tells the survivor from the UGV.
+        Three facts about the printed marker decide whether a sighting is
+        usable, and all three are properties of the paper rather than of the
+        code: which dictionary it was generated from, its id, and the length
+        of its outer black border. A wrong dictionary detects nothing at all,
+        a wrong id stores the sighting under role "unknown" which no later
+        step can recover, and a wrong length scales every PnP range by
+        exactly that ratio.
+
+        The mission currently carries one marker, on the UGV. The survivor
+        marker was removed from the hardware, so detecting a second role here
+        would only invite a misread to be filed as a survivor.
         """
         box = QGroupBox("ArUco 마커")
         row = QHBoxLayout(box)
@@ -657,23 +665,27 @@ class SlamExperimentWindow(QMainWindow):
         )
         self.aruco_check.toggled.connect(self._aruco_toggled)
 
+        self.marker_dict_combo = QComboBox()
+        for name in ("DICT_4X4_50", "DICT_4X4_100", "DICT_5X5_50",
+                     "DICT_6X6_50", "DICT_6X6_250", "DICT_7X7_50"):
+            self.marker_dict_combo.addItem(name)
+        self.marker_dict_combo.setCurrentText("DICT_4X4_50")
+        self.marker_dict_combo.setToolTip(
+            "인쇄된 마커를 생성한 사전. 다르면 한 장도 검출되지 않습니다 -- "
+            "오검출이 아니라 완전한 무반응으로 나타납니다."
+        )
+
         self.ugv_id_spin = QSpinBox()
         self.ugv_id_spin.setRange(0, 999)
         self.ugv_id_spin.setValue(1)
         self.ugv_id_spin.setToolTip("UGV에 부착한 마커의 인쇄된 ID.")
-        self.survivor_id_spin = QSpinBox()
-        self.survivor_id_spin.setRange(0, 999)
-        self.survivor_id_spin.setValue(2)
-        self.survivor_id_spin.setToolTip("조난자가 달고 있는 마커의 인쇄된 ID.")
-        for spin in (self.ugv_id_spin, self.survivor_id_spin):
-            spin.valueChanged.connect(self._update_marker_warning)
 
         self.marker_length_spin = QDoubleSpinBox()
         self.marker_length_spin.setRange(0.01, 2.0)
         self.marker_length_spin.setDecimals(3)
         self.marker_length_spin.setSingleStep(0.005)
         self.marker_length_spin.setSuffix(" m")
-        self.marker_length_spin.setValue(0.181)
+        self.marker_length_spin.setValue(0.22)
         self.marker_length_spin.setToolTip(
             "인쇄된 마커의 바깥 검은 테두리 한 변 길이. 실측값과 다르면 PnP "
             "거리가 정확히 그 비율만큼 틀어집니다."
@@ -694,7 +706,7 @@ class SlamExperimentWindow(QMainWindow):
         self.marker_restrict_check = QCheckBox("지정 ID만")
         self.marker_restrict_check.setChecked(False)
         self.marker_restrict_check.setToolTip(
-            "체크하면 위 두 ID 외의 마커는 무시합니다. 해제하면 모든 ID를 "
+            "체크하면 위 ID 외의 마커는 무시합니다. 해제하면 모든 ID를 "
             "검출하되 역할은 'unknown'으로 기록됩니다."
         )
 
@@ -702,10 +714,10 @@ class SlamExperimentWindow(QMainWindow):
         self.marker_warning.setObjectName("warning")
 
         row.addWidget(self.aruco_check)
+        row.addWidget(field_label("사전"))
+        row.addWidget(self.marker_dict_combo)
         row.addWidget(field_label("UGV ID"))
         row.addWidget(self.ugv_id_spin)
-        row.addWidget(field_label("조난자 ID"))
-        row.addWidget(self.survivor_id_spin)
         row.addWidget(self.marker_restrict_check)
         row.addWidget(field_label("마커 한 변"))
         row.addWidget(self.marker_length_spin)
@@ -718,8 +730,8 @@ class SlamExperimentWindow(QMainWindow):
 
     def _aruco_toggled(self, enabled: bool) -> None:
         for widget in (
+            self.marker_dict_combo,
             self.ugv_id_spin,
-            self.survivor_id_spin,
             self.marker_restrict_check,
             self.marker_length_spin,
             self.marker_hold_spin,
@@ -728,30 +740,30 @@ class SlamExperimentWindow(QMainWindow):
         self._update_marker_warning()
 
     def _update_marker_warning(self) -> None:
-        clash = (
-            self.aruco_check.isChecked()
-            and self.ugv_id_spin.value() == self.survivor_id_spin.value()
-        )
-        self.marker_warning.setText(
-            "두 마커 ID가 같습니다" if clash else ""
-        )
-        self.start_button.setEnabled(not clash and not self.process_manager.running)
+        """Kept as the single owner of the start button's enabled state.
+
+        It carried an id-clash warning while the mission ran two markers.
+        With one marker there is nothing left to clash, but the start button
+        is still gated here so that adding a check later has one place to go.
+        """
+        self.marker_warning.setText("")
+        self.start_button.setEnabled(not self.process_manager.running)
 
     def _marker_arguments(self):
-        """Launch arguments describing this mission's two markers."""
+        """Launch arguments describing this mission's one marker.
+
+        The dictionary goes out from here too. It used to be left to the
+        launch default, which meant the GUI silently ran whatever the launch
+        file happened to say -- the same trap the marker length fell into.
+        """
         if not self.aruco_check.isChecked():
             return ["aruco:=false"]
         ugv = self.ugv_id_spin.value()
-        survivor = self.survivor_id_spin.value()
-        if ugv == survivor:
-            raise ValueError(
-                "UGV 마커 ID와 조난자 마커 ID가 같습니다. 서로 다른 ID를 "
-                "지정해야 역할을 구분할 수 있습니다."
-            )
-        allowed = f"{ugv},{survivor}" if self.marker_restrict_check.isChecked() else "-1"
+        allowed = str(ugv) if self.marker_restrict_check.isChecked() else "-1"
         return [
             "aruco:=true",
-            f"marker_roles:={ugv}:ugv,{survivor}:survivor",
+            f"marker_dictionary:={self.marker_dict_combo.currentText()}",
+            f"marker_roles:={ugv}:ugv",
             f"allowed_ids:={allowed}",
             f"marker_length:={self.marker_length_spin.value():.3f}",
             f"marker_hold_seconds:={self.marker_hold_spin.value():.1f}",

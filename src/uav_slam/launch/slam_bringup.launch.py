@@ -186,12 +186,12 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument(
                 "marker_dictionary",
-                default_value="DICT_6X6_50",
+                default_value="DICT_4X4_50",
                 description="OpenCV ArUco dictionary the mission markers use.",
             ),
             DeclareLaunchArgument(
                 "marker_length",
-                default_value="0.13",
+                default_value="0.22",
                 description="OUTER black-border side length in metres.",
             ),
             DeclareLaunchArgument(
@@ -201,9 +201,10 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument(
                 "marker_roles",
-                # Both markers are DICT_6X6_50, 0.13 m. Note the ids are the
-                # reverse of the usual convention: the vehicle is 2, not 1.
-                default_value="2:ugv,1:survivor",
+                # One marker now, on the UGV: DICT_4X4_50, id 1, 0.22 m
+                # outer border. The survivor marker was taken off the
+                # hardware, so nothing should be filed under that role.
+                default_value="1:ugv",
                 description="ID:role pairs for the UGV and survivor markers.",
             ),
             DeclareLaunchArgument(
