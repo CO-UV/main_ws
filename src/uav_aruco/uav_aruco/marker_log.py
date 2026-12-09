@@ -47,6 +47,7 @@ def confirmation_record(
     map_position=None,
     map_orientation=None,
     confirmed_at: Optional[str] = None,
+    map_pose_at_stamp: bool = True,
 ) -> Dict:
     """Build the dictionary written for one confirmed marker."""
     record = {
@@ -71,12 +72,19 @@ def confirmation_record(
         "map_frame": None,
     }
     if map_frame is not None and map_position is not None:
+        note = (
+            "graph-optimized pose, for live display only; post-processed "
+            "maps must be placed from reference_pose"
+        )
+        if not map_pose_at_stamp:
+            note += (
+                "; taken from the latest correction rather than the one at "
+                "this sighting's stamp"
+            )
         record["map_frame"] = {
             "frame_id": map_frame,
-            "note": (
-                "graph-optimized pose, for live display only; post-processed "
-                "maps must be placed from reference_pose"
-            ),
+            "note": note,
+            "at_sighting_stamp": bool(map_pose_at_stamp),
             **_pose(map_position, map_orientation),
         }
     return record
@@ -113,11 +121,10 @@ def read_records(path: Path) -> List[Dict]:
 
 
 def latest_per_marker(records: List[Dict]) -> List[Dict]:
-    """Keep the most recent confirmation of each marker ID.
+    """Keep the most recent confirmation of each marker ID in a legacy log.
 
-    A marker may be confirmed several times in one run -- the UGV carries one,
-    so it is expected to be re-confirmed wherever it is seen again. The full
-    history stays in the file; this is the view for display.
+    Kept for inspecting logs produced before marker IDs became session-locked.
+    Live and post-processed map display intentionally uses first_per_marker().
     """
     newest: Dict[int, Dict] = {}
     for record in records:
@@ -128,3 +135,18 @@ def latest_per_marker(records: List[Dict]) -> List[Dict]:
         ):
             newest[marker_id] = record
     return [newest[key] for key in sorted(newest)]
+
+
+def first_per_marker(records: List[Dict]) -> List[Dict]:
+    """Keep the first confirmation of each marker ID.
+
+    New detector sessions only confirm an ID once. This also makes older logs
+    containing duplicate confirmations safe: a later, untransformable record
+    cannot replace the first stable RViz/map anchor.
+    """
+    first: Dict[int, Dict] = {}
+    for record in records:
+        marker_id = int(record.get("marker_id"))
+        if marker_id not in first:
+            first[marker_id] = record
+    return [first[key] for key in sorted(first)]

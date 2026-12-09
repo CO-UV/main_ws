@@ -5,6 +5,7 @@ from uav_aruco.confirmation import Confirmation
 from uav_aruco.marker_log import (
     append_record,
     confirmation_record,
+    first_per_marker,
     latest_per_marker,
     read_records,
 )
@@ -89,6 +90,15 @@ def test_latest_per_marker_keeps_the_most_recent_sighting():
     assert latest[0]["last_stamp"] == pytest.approx(94.0)
 
 
+def test_first_per_marker_keeps_the_original_stable_anchor():
+    early = make_record(confirmation=make_confirmation(marker_id=1, first=1.0, last=4.0))
+    late = make_record(confirmation=make_confirmation(marker_id=1, first=90.0, last=94.0))
+    other = make_record(confirmation=make_confirmation(marker_id=2))
+    first = first_per_marker([early, late, other])
+    assert [item["marker_id"] for item in first] == [1, 2]
+    assert first[0]["last_stamp"] == pytest.approx(4.0)
+
+
 def test_parse_marker_roles_reads_the_mission_pairs():
     assert parse_marker_roles("1:ugv,2:survivor") == {1: "ugv", 2: "survivor"}
     assert parse_marker_roles(" 3 : survivor ") == {3: "survivor"}
@@ -105,3 +115,39 @@ def test_parse_allowed_ids_defaults_to_keeping_everything():
     assert parse_allowed_ids("-1") == {-1}
     assert parse_allowed_ids("") == {-1}
     assert parse_allowed_ids("1,2") == {1, 2}
+
+
+def test_a_map_pose_taken_at_the_sighting_stamp_says_so():
+    record = confirmation_record(
+        make_confirmation(), role="ugv", reference_frame="odom", detector="opencv",
+        marker_length_m=0.13, map_frame="map",
+        map_position=[1.0, 2.0, 3.0], map_orientation=[0.0, 0.0, 0.0, 1.0],
+    )
+
+    assert record["map_frame"]["at_sighting_stamp"] is True
+    assert "latest correction" not in record["map_frame"]["note"]
+
+
+def test_a_map_pose_from_the_latest_correction_is_labelled():
+    # Replaying a bag has no correction at the sighting's own stamp: the
+    # images carry the original capture time. The pose is still worth having
+    # for the live display, but the record has to say which one it is.
+    record = confirmation_record(
+        make_confirmation(), role="ugv", reference_frame="odom", detector="opencv",
+        marker_length_m=0.13, map_frame="map",
+        map_position=[1.0, 2.0, 3.0], map_orientation=[0.0, 0.0, 0.0, 1.0],
+        map_pose_at_stamp=False,
+    )
+
+    assert record["map_frame"]["at_sighting_stamp"] is False
+    assert "latest correction" in record["map_frame"]["note"]
+
+
+def test_a_record_with_no_map_pose_still_carries_the_reference_pose():
+    record = confirmation_record(
+        make_confirmation(), role="ugv", reference_frame="odom", detector="opencv",
+        marker_length_m=0.13,
+    )
+
+    assert record["map_frame"] is None
+    assert record["reference_pose"]["position_m"] == [1.0, 2.0, 3.0]

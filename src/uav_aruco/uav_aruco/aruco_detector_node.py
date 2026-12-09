@@ -232,6 +232,9 @@ class ArucoDetectorNode(Node):
         self.latest_image_stamp = None
         self._pending = []
         self._confirmed = []
+        #: Markers already reported as unpublishable, so the warning is not
+        #: repeated every second by the publish timer.
+        self._hidden_reported = []
         self._dropped_for_tf = 0
         self._rejected_for_spread = 0
         self.odom_history = PoseHistory()
@@ -775,14 +778,32 @@ class ArucoDetectorNode(Node):
     def _on_confirmed(self, confirmation, time):
         role = self.role_for(confirmation.marker_id)
         map_position = map_orientation = None
+        at_stamp = True
         resolved = self._lookup(self.map_frame, self.reference_frame, time)
+        if resolved is None:
+            # map -> odom is the loop-closure correction, not a pose: it moves
+            # slowly and the latest one is the right answer for anything but
+            # an audit. Replaying a bag has no transform at the sighting's own
+            # stamp at all -- the images carry the original capture time while
+            # the correction is published now -- and without this fallback the
+            # marker is confirmed and logged but never published, so the live
+            # display stays empty through a whole replayed mission.
+            at_stamp = False
+            resolved = self._lookup(self.map_frame, self.reference_frame, Time())
         if resolved is None:
             self.get_logger().warning(
                 f"No {self.map_frame} -> {self.reference_frame} transform for "
-                f"marker {confirmation.marker_id}; recording the "
-                f"{self.reference_frame} pose only"
+                f"marker {confirmation.marker_id}, at its stamp or at all; "
+                f"recording the {self.reference_frame} pose only. It will not "
+                f"appear on the live display."
             )
         else:
+            if not at_stamp:
+                self.get_logger().info(
+                    f"No {self.map_frame} -> {self.reference_frame} transform "
+                    f"at marker {confirmation.marker_id}'s stamp; using the "
+                    f"latest correction instead."
+                )
             map_position, map_orientation = geometry.compose(
                 resolved[0],
                 resolved[1],
@@ -800,6 +821,7 @@ class ArucoDetectorNode(Node):
             map_position=map_position,
             map_orientation=map_orientation,
             confirmed_at=datetime.now().isoformat(timespec="milliseconds"),
+            map_pose_at_stamp=at_stamp,
         )
         self._confirmed.append(record)
 
@@ -824,9 +846,14 @@ class ArucoDetectorNode(Node):
         if not self._confirmed:
             return
         array = MarkerArray()
-        for index, record in enumerate(marker_log.latest_per_marker(self._confirmed)):
+        hidden = []
+        for index, record in enumerate(marker_log.first_per_marker(self._confirmed)):
             pose_source = record.get("map_frame")
             if pose_source is None:
+                # Confirmed and logged, but with no pose in the frame this
+                # topic is published in. Say so once rather than leaving the
+                # mission display quietly empty.
+                hidden.append(record["marker_id"])
                 continue
             color = _ROLE_COLORS.get(record["role"], _ROLE_COLOR_DEFAULT)
             body = Marker()
@@ -866,6 +893,14 @@ class ArucoDetectorNode(Node):
 
             array.markers.append(body)
             array.markers.append(label)
+        if hidden and hidden != self._hidden_reported:
+            self._hidden_reported = list(hidden)
+            self.get_logger().warning(
+                f"Marker(s) {sorted(hidden)} are confirmed but have no "
+                f"{self.map_frame} pose, so they cannot be published on "
+                f"{self.get_parameter('markers_topic').value} and will not "
+                f"reach the mission display."
+            )
         if array.markers:
             self.markers_pub.publish(array)
 
@@ -988,7 +1023,7 @@ class ArucoDetectorNode(Node):
             cv2.putText(frame, text, (x + pad, ty), font, scale, color, thick, cv2.LINE_AA)
 
     def _draw_hud(self, frame, n_markers, n_rejected, n_clipped=0):
-        confirmed = len(marker_log.latest_per_marker(self._confirmed))
+        confirmed = len(marker_log.first_per_marker(self._confirmed))
         txt = (
             f"markers: {n_markers}   rejected: {n_rejected}"
             + (f" ({n_clipped} at edge)" if n_clipped else "")

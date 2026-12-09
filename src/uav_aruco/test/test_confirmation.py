@@ -81,13 +81,20 @@ def test_replayed_frame_cannot_confirm_for_free():
         assert tracker.add(sighting(0.0)) is None
 
 
-def test_one_confirmation_per_continuous_run():
+def test_one_confirmation_per_marker_for_the_whole_session():
     tracker = ConfirmationTracker(hold_seconds=3.0, max_gap_seconds=0.5, min_samples=5)
     assert len(feed(tracker, np.arange(0.0, 6.0, 0.1))) == 1
 
-    # After the marker goes away and comes back it may confirm again: the UGV
-    # carries one, so it is expected to be re-confirmed elsewhere.
-    assert len(feed(tracker, np.arange(10.0, 13.5, 0.1))) == 1
+    # Leaving the image and returning must not replace the first map anchor.
+    assert len(feed(tracker, np.arange(10.0, 13.5, 0.1))) == 0
+
+
+def test_reset_keeps_confirmed_marker_locked():
+    tracker = ConfirmationTracker(hold_seconds=0.0, min_samples=1)
+    assert tracker.add(sighting(1.0)) is not None
+    assert tracker.reset() == []
+    assert tracker.expire(100.0) == []
+    assert tracker.add(sighting(101.0)) is None
 
 
 def test_markers_are_tracked_independently():
@@ -226,7 +233,7 @@ def test_a_marker_is_recorded_on_the_first_read_when_no_hold_is_asked_for():
     assert result.position_spread_m == 0.0
 
 
-def test_recording_immediately_still_reports_only_once_per_run():
+def test_recording_immediately_still_reports_only_once_per_session():
     """Otherwise every frame of a marker in view rewrites the log."""
     tracker = ConfirmationTracker(hold_seconds=0.0, min_samples=1)
     identity = np.array([0.0, 0.0, 0.0, 1.0])
@@ -237,9 +244,9 @@ def test_recording_immediately_still_reports_only_once_per_run():
     assert sum(1 for r in results if r is not None) == 1
 
 
-def test_the_marker_is_recorded_again_after_it_leaves_and_returns():
+def test_the_marker_stays_locked_after_it_leaves_and_returns():
     tracker = ConfirmationTracker(hold_seconds=0.0, max_gap_seconds=0.5, min_samples=1)
     identity = np.array([0.0, 0.0, 0.0, 1.0])
     assert tracker.add(Sighting(1, 100.0, np.zeros(3), identity)) is not None
     assert tracker.add(Sighting(1, 100.1, np.zeros(3), identity)) is None
-    assert tracker.add(Sighting(1, 102.0, np.zeros(3), identity)) is not None
+    assert tracker.add(Sighting(1, 102.0, np.zeros(3), identity)) is None

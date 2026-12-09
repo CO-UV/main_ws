@@ -105,7 +105,7 @@ def _median_or_none(values) -> Optional[float]:
 
 
 class ConfirmationTracker:
-    """Accumulate sightings and emit one confirmation per continuous run."""
+    """Accumulate sightings and emit at most one confirmation per marker ID."""
 
     def __init__(
         self,
@@ -128,6 +128,12 @@ class ConfirmationTracker:
         """Feed one sighting; return a Confirmation when a run completes."""
         track = self._tracks.get(sighting.marker_id)
         if track is not None:
+            # A physical mission marker keeps one stable anchor for the whole
+            # detector process.  Letting it confirm again after leaving the
+            # image used to replace the good RViz pose with a later pose that
+            # could not always be transformed into the map frame.
+            if track.confirmed:
+                return None
             if sighting.stamp <= track.last_stamp:
                 # Wi-Fi/DDS can deliver an older frame after a newer one.
                 # Accepting it would corrupt the run's ordering and let a
@@ -171,14 +177,23 @@ class ConfirmationTracker:
         return self._tracks.pop(int(marker_id), None) is not None
 
     def reset(self) -> List[int]:
-        """Drop every run in progress. Returns the marker IDs dropped.
+        """Drop unconfirmed runs while retaining accepted marker IDs.
 
         Used when odometry restarts: the sightings already collected are in the
         old odometry space, and averaging them with the ones that follow would
-        report a position that is in neither.
+        report a position that is in neither. Confirmed markers retain their
+        first anchor and must not be detected again in the new odometry space.
         """
-        dropped = sorted(self._tracks)
-        self._tracks.clear()
+        dropped = sorted(
+            marker_id
+            for marker_id, track in self._tracks.items()
+            if not track.confirmed
+        )
+        self._tracks = {
+            marker_id: track
+            for marker_id, track in self._tracks.items()
+            if track.confirmed
+        }
         return dropped
 
     def expire(self, now_stamp: float) -> List[int]:
@@ -186,7 +201,8 @@ class ConfirmationTracker:
         dropped = [
             marker_id
             for marker_id, track in self._tracks.items()
-            if now_stamp - track.last_stamp > self.max_gap_seconds
+            if not track.confirmed
+            and now_stamp - track.last_stamp > self.max_gap_seconds
         ]
         for marker_id in dropped:
             del self._tracks[marker_id]
