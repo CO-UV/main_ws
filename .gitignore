@@ -13,3 +13,6 @@ bags/
 # Mission runs: each carries its own bag plus the map and navigation
 # products rebuilt from it. 81 GB as of this commit.
 missions/
+# UGV-side RTAB-Map databases, dropped here to align against a UAV map.
+# Same reason as maps/ and missions/: they grow with the drive, not the code.
+ugv_map/
