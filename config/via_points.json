@@ -1,0 +1,8 @@
+{
+  "_comment": "Map-frame [x, y] points the UGV route must pass through, in order. Laid out for the cone field: west of the square, up its outside, over the top of the left column, then down and east under the inner wall. Empty the list to plan straight to the survivor.",
+  "via_points": [
+    [-1.55, 1.18],
+    [0.40, 2.20],
+    [1.09, -0.13]
+  ]
+}

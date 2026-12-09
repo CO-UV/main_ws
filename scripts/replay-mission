@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""녹화해 둔 미션을 UAV 대신 재생한다. GUI 재실험용.
+
+미션 bag에는 UAV가 실제로 보낸 압축 스트림과, 그것을 main PC에서 풀어 만든
+`/main/uav/...` 사본이 같이 들어 있다. 둘 다 재생하면 GUI가 띄워 둔 압축 해제
+노드와 같은 토픽을 두고 싸운다. 그래서 여기서는 UAV가 보낸 것만 재생하고,
+`/main/...` 은 GUI가 살아 있는 비행 때와 똑같이 다시 만들게 둔다. 그러면 압축
+해제 -> depth 정합 -> VO -> RTAB-Map -> ArUco 전 구간이 그날과 같은 입력으로
+다시 돈다.
+
+    scripts/replay-mission 2026-09-03_07-07-30
+    scripts/replay-mission missions/2026-09-03_07-07-30/bag/... --rate 0.5
+
+기본으로 일시정지 상태에서 뜬다. GUI에서 미션을 시작해 SLAM이 다 올라온 뒤
+스페이스바를 눌러야 bag 앞부분을 놓치지 않는다.
+"""
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+WORKSPACE = Path(__file__).resolve().parent.parent
+
+#: 재생하지 않을 접두사. main PC가 만들어 내는 것들이라 GUI가 다시 만든다.
+LOCAL_PREFIX = "/main/"
+
+
+def bag_directory(argument):
+    """미션 ID로도, bag 경로로도 부를 수 있게 한다."""
+    candidate = Path(argument)
+    if (candidate / "metadata.yaml").is_file():
+        return candidate
+    mission = WORKSPACE / "missions" / argument / "bag" / argument
+    if (mission / "metadata.yaml").is_file():
+        return mission
+    raise SystemExit(f"metadata.yaml 이 있는 bag 을 찾지 못했습니다: {argument}")
+
+
+def uav_topics(bag):
+    """빈 토픽은 뺀다. rosbag2 는 없는 토픽을 요청하면 조용히 아무것도 안 낸다."""
+    import yaml
+
+    metadata = yaml.safe_load((bag / "metadata.yaml").read_text())
+    information = metadata["rosbag2_bagfile_information"]
+    return sorted(
+        entry["topic_metadata"]["name"]
+        for entry in information["topics_with_message_count"]
+        if entry["message_count"] > 0
+        and not entry["topic_metadata"]["name"].startswith(LOCAL_PREFIX)
+    )
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="미션 bag 을 UAV 대신 재생한다.")
+    parser.add_argument("bag", help="미션 ID 또는 bag 디렉터리")
+    parser.add_argument("--rate", default="1.0",
+                        help="재생 배속. VO 가 프레임을 흘리면 0.5 로 낮춘다.")
+    parser.add_argument("--no-pause", action="store_true",
+                        help="일시정지 없이 바로 재생한다.")
+    arguments = parser.parse_args(argv)
+
+    bag = bag_directory(arguments.bag)
+    topics = uav_topics(bag)
+    if not topics:
+        raise SystemExit(f"UAV 가 보낸 토픽이 없습니다: {bag}")
+
+    command = ["ros2", "bag", "play", str(bag), "--rate", arguments.rate]
+    if not arguments.no_pause:
+        command.append("--start-paused")
+    command += ["--topics"] + topics
+
+    print(f"재생: {bag}")
+    for topic in topics:
+        print(f"  {topic}")
+    if not arguments.no_pause:
+        print("\nGUI 에서 미션을 시작하고 SLAM 이 올라온 뒤 스페이스바를 누르세요.")
+    return subprocess.call(command)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

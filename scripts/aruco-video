@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""미션 bag에 녹화된 아르코 디버그 영상을 mp4로 뽑아 Downloads에 저장한다.
+
+    scripts/aruco-video                      # 가장 최근 미션
+    scripts/aruco-video 2026-09-03_11-21-10  # 미션 ID 지정
+    scripts/aruco-video --fps 30 --output ~/a.mp4
+
+프레임은 ffmpeg에 파이프로 흘려보낸다. 640x480 bgr8 한 장이 900 KB라 2000장을
+한꺼번에 들고 있으면 1.8 GB가 되고, 실제로 필요한 건 언제나 한 장뿐이다.
+
+재생 속도는 bag의 수신 시각에서 실측한 평균 프레임률을 쓴다. 고정 30fps로
+박으면 링크가 프레임을 흘린 구간이 빨리 감기처럼 보인다.
+"""
+import argparse
+import shutil
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+
+WORKSPACE = Path(__file__).resolve().parent.parent
+DEFAULT_TOPIC = "/main/aruco/debug_image"
+
+
+def latest_mission(missions_root):
+    """가장 최근 미션. 이름이 곧 시각이라 이름 정렬이면 충분하다."""
+    candidates = sorted(
+        (path for path in missions_root.iterdir() if path.is_dir()),
+        reverse=True,
+    )
+    for mission in candidates:
+        if bag_directory(mission) is not None:
+            return mission
+    raise SystemExit(f"bag 이 있는 미션이 없습니다: {missions_root}")
+
+
+def bag_directory(mission):
+    for candidate in sorted((mission / "bag").glob("*")):
+        if (candidate / "metadata.yaml").is_file():
+            return candidate
+    return None
+
+
+def resolve(argument):
+    """미션 ID로도, 미션 경로로도, bag 경로로도 부를 수 있게 한다."""
+    if argument is None:
+        return latest_mission(WORKSPACE / "missions")
+    candidate = Path(argument)
+    for mission in (candidate, WORKSPACE / "missions" / argument):
+        if (mission / "metadata.yaml").is_file() and (mission / "bag").is_dir():
+            return mission
+        if mission.is_dir() and bag_directory(mission) is not None:
+            return mission
+    if (candidate / "metadata.yaml").is_file():
+        return candidate
+    raise SystemExit(f"미션이나 bag 을 찾지 못했습니다: {argument}")
+
+
+def bag_of(target):
+    if (target / "metadata.yaml").is_file():
+        return target
+    found = bag_directory(target)
+    if found is None:
+        raise SystemExit(f"미션에 bag 이 없습니다: {target}")
+    return found
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="미션 bag 의 아르코 디버그 영상을 mp4 로 저장한다.")
+    parser.add_argument("mission", nargs="?", help="미션 ID 또는 경로 (기본: 최근)")
+    parser.add_argument("--topic", default=DEFAULT_TOPIC)
+    parser.add_argument("--fps", type=float, help="기본: bag 에서 실측한 평균")
+    parser.add_argument("--output", type=Path, help="기본: ~/Downloads/aruco-<미션ID>.mp4")
+    parser.add_argument("--crf", type=int, default=23, help="H.264 품질, 낮을수록 좋음")
+    arguments = parser.parse_args(argv)
+
+    if shutil.which("ffmpeg") is None:
+        raise SystemExit("ffmpeg 가 없습니다: sudo apt install ffmpeg")
+
+    target = resolve(arguments.mission)
+    bag = bag_of(target)
+    mission_id = target.name if (target / "mission.json").is_file() else bag.name
+
+    information = yaml.safe_load(
+        (bag / "metadata.yaml").read_text()
+    )["rosbag2_bagfile_information"]
+    counts = {
+        entry["topic_metadata"]["name"]: entry["message_count"]
+        for entry in information["topics_with_message_count"]
+    }
+    if not counts.get(arguments.topic):
+        available = ", ".join(
+            name for name, count in sorted(counts.items())
+            if count and "image" in name.lower()
+        ) or "없음"
+        raise SystemExit(
+            f"{bag.name} 에 {arguments.topic} 이 없습니다.\n  이미지 토픽: {available}")
+
+    output = arguments.output or (
+        Path.home() / "Downloads" / f"aruco-{mission_id}.mp4")
+    output = output.expanduser()
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    from rclpy.serialization import deserialize_message
+    from rosidl_runtime_py.utilities import get_message
+
+    files = [bag / name for name in information["relative_file_paths"]]
+    # 크기와 프레임률은 첫 파일의 첫 장과 전체 수신 시각에서 정한다.
+    reader = _messages(files, arguments.topic, get_message, deserialize_message)
+    try:
+        first_stamp, first_image = next(reader)
+    except StopIteration:
+        raise SystemExit(f"{arguments.topic} 에 프레임이 없습니다.")
+    if first_image.encoding != "bgr8":
+        raise SystemExit(
+            f"bgr8 만 변환합니다. 이 토픽은 {first_image.encoding} 입니다.")
+    width, height = first_image.width, first_image.height
+    fps = arguments.fps or _measured_fps(files, arguments.topic)
+
+    command = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "bgr24",
+        "-s", f"{width}x{height}", "-r", f"{fps:.4f}", "-i", "-",
+        "-c:v", "libx264", "-crf", str(arguments.crf),
+        # yuv420p: 이게 없으면 브라우저와 대부분의 플레이어가 못 연다.
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        str(output),
+    ]
+    print(f"{bag.name}  {arguments.topic}")
+    print(f"  {width}x{height}  {counts[arguments.topic]} 프레임  {fps:.1f} fps")
+    encoder = subprocess.Popen(command, stdin=subprocess.PIPE)
+    written = 0
+    try:
+        encoder.stdin.write(bytes(first_image.data))
+        written += 1
+        for _stamp, image in reader:
+            encoder.stdin.write(bytes(image.data))
+            written += 1
+            if written % 200 == 0:
+                print(f"  {written}/{counts[arguments.topic]}", end="\r", flush=True)
+        encoder.stdin.close()
+    except BrokenPipeError:
+        raise SystemExit("ffmpeg 가 중간에 종료했습니다.")
+    if encoder.wait() != 0:
+        raise SystemExit("ffmpeg 인코딩 실패")
+    size = output.stat().st_size / 1e6
+    print(f"  저장 완료: {output}  ({written} 프레임, {size:.1f} MB)")
+    return 0
+
+
+def _messages(files, topic, get_message, deserialize_message):
+    for path in files:
+        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            row = connection.execute(
+                "SELECT id, type FROM topics WHERE name=?", (topic,)
+            ).fetchone()
+            if row is None:
+                continue
+            topic_id, type_name = row
+            message_type = get_message(type_name)
+            for stamp, blob in connection.execute(
+                "SELECT timestamp, data FROM messages WHERE topic_id=? "
+                "ORDER BY timestamp", (topic_id,)
+            ):
+                yield stamp, deserialize_message(blob, message_type)
+        finally:
+            connection.close()
+
+
+def _measured_fps(files, topic, fallback=30.0):
+    """bag 의 수신 시각으로 잰 평균. 흘린 프레임까지 포함한 실제 속도다."""
+    first = last = None
+    count = 0
+    for path in files:
+        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            row = connection.execute(
+                "SELECT id FROM topics WHERE name=?", (topic,)
+            ).fetchone()
+            if row is None:
+                continue
+            found = connection.execute(
+                "SELECT count(*), min(timestamp), max(timestamp) "
+                "FROM messages WHERE topic_id=?", (row[0],)
+            ).fetchone()
+            if not found or not found[0]:
+                continue
+            count += found[0]
+            first = found[1] if first is None else min(first, found[1])
+            last = found[2] if last is None else max(last, found[2])
+        finally:
+            connection.close()
+    span = (last - first) / 1e9 if first is not None and last > first else 0.0
+    return count / span if span > 0 and count > 1 else fallback
+
+
+if __name__ == "__main__":
+    sys.exit(main())

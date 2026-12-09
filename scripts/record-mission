@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""화면과 소리를 한 파일로 녹화한다. Wayland/GNOME 42용.
+
+GNOME 기본 녹화기(PrtSc)는 소리를 담지 못한다. 다만 그 녹화 서비스는 GStreamer
+파이프라인을 통째로 교체할 수 있게 열려 있어서, 영상 인코더 옆에 pulsesrc를
+붙이고 webmmux로 같이 묶으면 소리가 처음부터 같은 파일에 들어간다. 나중에
+합치는 방식이 아니라 한 파이프라인이 두 스트림을 같은 클럭으로 쓰므로 립싱크가
+어긋나지 않고, ffmpeg 같은 추가 설치도 필요 없다.
+
+한 프로세스가 계속 붙잡고 있어야 하는 이유: gnome-shell은 녹화기를 D-Bus
+발신자별로 들고 있어서, 시작과 정지가 같은 연결에서 나가야 한다. 별도의
+`gdbus call`로 정지하면 자기 녹화기를 찾지 못하고 조용히 실패한다.
+
+    scripts/record-mission [이름]
+
+Ctrl+C 를 누르면 정지하고 저장 경로를 찍는다.
+"""
+import signal
+import subprocess
+import sys
+from datetime import datetime
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+FRAMERATE = 30
+
+# 서비스가 이 문자열 앞에 pipewiresrc를, 뒤에 filesink를 붙인다. 그래서 반드시
+# 먹서로 끝나야 하고, 영상 체인과 소리 체인은 먹서를 이름으로 미리 참조한다
+# (gst-launch가 나중에 선언된 요소로의 링크를 나중에 해결해 준다).
+# 영상 부분은 GNOME 42 기본값 그대로다 - 화질을 건드리지 않으려고.
+PIPELINE = (
+    "videoconvert chroma-mode=GST_VIDEO_CHROMA_MODE_NONE"
+    " dither=GST_VIDEO_DITHER_NONE"
+    " matrix-mode=GST_VIDEO_MATRIX_MODE_OUTPUT_ONLY n-threads=%T"
+    " ! queue"
+    " ! vp8enc cpu-used=16 max-quantizer=17 deadline=1 keyframe-mode=disabled"
+    " threads=%T static-threshold=1000 buffer-size=20000"
+    " ! queue ! mux.video_0"
+    # provide-clock=false: 파이프라인 클럭을 pipewiresrc 쪽에 맡긴다. pulsesrc가
+    # 클럭을 잡으면 긴 녹화에서 영상이 소리보다 조금씩 밀린다.
+    " pulsesrc device={monitor} provide-clock=false"
+    " ! queue ! audioconvert ! audioresample"
+    # 채널/샘플레이트를 못 박는다. 안 박으면 스테레오 monitor인데도 모노로
+    # 협상되는 경우가 있다 (실측).
+    " ! audio/x-raw,channels=2,rate=48000 ! vorbisenc"
+    " ! queue ! mux.audio_0"
+    " webmmux name=mux"
+)
+
+
+def default_monitor():
+    """지금 소리가 나가고 있는 출력 장치의 monitor.
+
+    고정된 이름을 박지 않는 이유: 블루투스 헤드셋과 내장 스피커 사이를 오가면
+    sink 이름이 통째로 바뀌고, 그때마다 조용히 무음이 녹화된다.
+    """
+    sink = subprocess.run(["pactl", "get-default-sink"],
+                          capture_output=True, text=True, check=True)
+    return sink.stdout.strip() + ".monitor"
+
+
+def main(argv):
+    name = argv[1] if len(argv) > 1 else "mission"
+    # 시각은 여기서 붙인다. 서비스의 %d/%t 는 로케일 형식이라 파일명에 콜론과
+    # 공백이 섞여 나온다 ("mission-09-03-2026-02:27:32 AM.webm"). 미션 ID와
+    # 같은 표기로 맞춰 두면 bag/맵 산출물과 나란히 놓고 보기 쉽다.
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    template = f"{name}-{stamp}.webm"
+
+    monitor = default_monitor()
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    # a{sv} 안에 들어갈 값만 Variant로 감싼다. 바깥 dict까지 Variant로 만들면
+    # 아래 "(sa{sv})" 조립이 그것을 다시 매핑으로 읽으려다 깨진다.
+    options = {
+        "pipeline": GLib.Variant("s", PIPELINE.format(monitor=monitor)),
+        "framerate": GLib.Variant("i", FRAMERATE),
+        "draw-cursor": GLib.Variant("b", True),
+    }
+
+    started, path = bus.call_sync(
+        "org.gnome.Shell.Screencast", "/org/gnome/Shell/Screencast",
+        "org.gnome.Shell.Screencast", "Screencast",
+        GLib.Variant("(sa{sv})", (template, options)),
+        GLib.VariantType("(bs)"), Gio.DBusCallFlags.NONE, -1, None).unpack()
+
+    if not started:
+        # 서비스는 이유를 돌려주지 않는다. 현실적으로 겪는 경우는 이 셋이다.
+        print("녹화를 시작하지 못했습니다.", file=sys.stderr)
+        print("  - 이미 다른 녹화가 진행 중인지 (PrtSc 녹화 포함)",
+              file=sys.stderr)
+        print("  - 화면 공유 권한을 거부했는지", file=sys.stderr)
+        print("  - org.gnome.desktop.lockdown disable-save-to-disk 가 켜져 있는지",
+              file=sys.stderr)
+        return 1
+
+    print(f"녹화 중  ·  소리: {monitor}")
+    print(f"저장 위치: {path}")
+    print("정지하려면 Ctrl+C")
+
+    loop = GLib.MainLoop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (loop.quit(), True)[1])
+    loop.run()
+
+    # 여기서 EOS가 흘러 webm 헤더가 마무리된다. 이 과정 없이 프로세스를 죽이면
+    # 파일이 재생 불가능한 상태로 남는다.
+    bus.call_sync(
+        "org.gnome.Shell.Screencast", "/org/gnome/Shell/Screencast",
+        "org.gnome.Shell.Screencast", "StopScreencast",
+        None, GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE, -1, None)
+    print(f"\n저장 완료: {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
