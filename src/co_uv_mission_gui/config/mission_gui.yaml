@@ -1,0 +1,13 @@
+topics:
+  color: /main/uav/camera/color/image_raw
+  depth: /main/uav/camera/depth/image_rect_raw
+  odom: /vo/odom
+  markers: /main/aruco/markers
+marker_roles:
+  # Roles come from the detector's marker_roles parameter at run time; this
+  # records the hardware. Both markers are DICT_6X6_50 with a 0.13 m outer side.
+  vehicle: 2
+  victim: 1
+timeouts:
+  topic_stale_seconds: 2.0
+  confirmation_seconds: 30
