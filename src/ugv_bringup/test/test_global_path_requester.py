@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 import rclpy
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
-from nav_msgs.msg import Path
+from nav_msgs.msg import OccupancyGrid, Path
 
 from ugv_bringup.global_path_requester import GlobalPathRequester
 
@@ -244,3 +244,165 @@ def test_the_transform_can_be_disabled_for_real_localization(requester):
     requester.broadcast_initial_tf = False
     requester._broadcast_start_transform()
     assert requester.sent_transforms == []
+
+
+# -- via points ------------------------------------------------------------
+
+
+def via_path(*points, frame="map"):
+    message = Path()
+    message.header.frame_id = frame
+    message.poses = [pose_stamped(x, y, frame) for x, y in points]
+    return message
+
+
+def test_via_points_split_the_request_into_legs(requester):
+    requester._via_points_callback(via_path((2.0, 0.0), (2.0, 4.0)))
+    requester._initial_pose_callback(initial_pose(0.0, 0.0))
+    requester._goal_callback(pose_stamped(6.0, 4.0))
+
+    requester._dispatch_pending_goal()
+
+    assert len(requester._pending_legs) == 3
+    assert len(requester.sent_goals) == 1
+    assert requester.sent_goals[0].start.pose.position.x == pytest.approx(0.0)
+    assert requester.sent_goals[0].goal.pose.position.y == pytest.approx(0.0)
+    assert requester.sent_goals[0].goal.pose.position.x == pytest.approx(2.0)
+
+
+def test_each_leg_starts_where_the_previous_one_ended(requester):
+    requester._via_points_callback(via_path((2.0, 0.0)))
+    requester._initial_pose_callback(initial_pose(0.0, 0.0))
+    requester._goal_callback(pose_stamped(6.0, 4.0))
+    requester._dispatch_pending_goal()
+
+    requester._path_result_callback(result_future(path_with(3)))
+
+    assert len(requester.sent_goals) == 2
+    assert requester.sent_goals[1].start.pose.position.x == pytest.approx(2.0)
+    assert requester.sent_goals[1].goal.pose.position.x == pytest.approx(6.0)
+    assert requester.published_paths == []
+
+
+def test_the_legs_are_published_as_one_path_without_a_repeated_join(requester):
+    requester._via_points_callback(via_path((2.0, 0.0)))
+    requester._initial_pose_callback(initial_pose(0.0, 0.0))
+    requester._goal_callback(pose_stamped(6.0, 4.0))
+    requester._dispatch_pending_goal()
+
+    requester._path_result_callback(result_future(path_with(3)))
+    requester._path_result_callback(result_future(path_with(4)))
+
+    assert len(requester.published_paths) == 1
+    # 3 + 4 poses, less the one both legs share at the via point.
+    assert len(requester.published_paths[0].poses) == 6
+
+
+def test_a_failed_leg_discards_the_whole_route(requester):
+    requester._via_points_callback(via_path((2.0, 0.0)))
+    requester._initial_pose_callback(initial_pose(0.0, 0.0))
+    requester._goal_callback(pose_stamped(6.0, 4.0))
+    requester._dispatch_pending_goal()
+    requester._path_result_callback(result_future(path_with(3)))
+
+    requester._path_result_callback(result_future(path_with(0)))
+
+    assert requester.published_paths == []
+    assert requester._pending_legs == []
+    assert requester._planned_poses == []
+
+
+def test_via_points_in_another_frame_are_rejected(requester):
+    requester._via_points_callback(via_path((2.0, 0.0), frame="odom"))
+    assert requester.via_points == []
+
+
+def test_no_via_points_still_sends_one_leg(requester):
+    requester._initial_pose_callback(initial_pose(0.0, 0.0))
+    requester._goal_callback(pose_stamped(6.0, 4.0))
+
+    requester._dispatch_pending_goal()
+    requester._path_result_callback(result_future(path_with(4)))
+
+    assert len(requester.sent_goals) == 1
+    assert len(requester.published_paths) == 1
+    assert len(requester.published_paths[0].poses) == 4
+
+
+# -- snapping a pose off its own body --------------------------------------
+
+
+def costmap(values, resolution=1.0, origin=(0.0, 0.0)):
+    """values: rows of costs, row 0 at minimum y."""
+    grid = OccupancyGrid()
+    grid.info.resolution = resolution
+    grid.info.height = len(values)
+    grid.info.width = len(values[0])
+    grid.info.origin.position.x, grid.info.origin.position.y = origin
+    grid.data = [cost for row in values for cost in row]
+    return grid
+
+
+def test_a_pose_on_an_obstacle_moves_to_the_nearest_free_cell(requester):
+    requester.snap_radius = 3.0
+    requester._costmap_callback(costmap([[0, 0, 0], [0, 100, 0], [0, 0, 0]]))
+
+    moved = requester._snapped(pose_stamped(1.5, 1.5), "Start")
+
+    assert (moved.pose.position.x, moved.pose.position.y) != (1.5, 1.5)
+    assert requester._cost_at(moved.pose.position.x, moved.pose.position.y) == 0
+
+
+def test_a_pose_already_in_free_space_is_left_alone(requester):
+    requester._costmap_callback(costmap([[0, 0, 0], [0, 100, 0], [0, 0, 0]]))
+
+    moved = requester._snapped(pose_stamped(0.5, 0.5), "Start")
+
+    assert moved.pose.position.x == pytest.approx(0.5)
+    assert moved.pose.position.y == pytest.approx(0.5)
+
+
+def test_the_inscribed_ring_counts_as_an_obstacle(requester):
+    # NavFn refuses 253, which the OccupancyGrid carries as 99.
+    requester.snap_radius = 3.0
+    requester._costmap_callback(costmap([[0, 0, 0], [0, 99, 0], [0, 0, 0]]))
+
+    moved = requester._snapped(pose_stamped(1.5, 1.5), "Start")
+
+    assert (moved.pose.position.x, moved.pose.position.y) != (1.5, 1.5)
+
+
+def test_unknown_space_is_snappable_only_when_the_planner_allows_it(requester):
+    requester.snap_radius = 3.0
+    requester._costmap_callback(costmap([[-1, -1, -1], [-1, 100, -1], [-1, -1, -1]]))
+
+    requester.snap_through_unknown = True
+    moved = requester._snapped(pose_stamped(1.5, 1.5), "Start")
+    assert (moved.pose.position.x, moved.pose.position.y) != (1.5, 1.5)
+
+    requester.snap_through_unknown = False
+    unchanged = requester._snapped(pose_stamped(1.5, 1.5), "Start")
+    assert (unchanged.pose.position.x, unchanged.pose.position.y) == (1.5, 1.5)
+
+
+def test_a_pose_is_not_snapped_without_a_costmap(requester):
+    moved = requester._snapped(pose_stamped(1.5, 1.5), "Start")
+    assert moved.pose.position.x == pytest.approx(1.5)
+
+
+def test_snapping_applies_to_start_via_and_goal(requester):
+    requester.snap_radius = 3.0
+    requester._costmap_callback(
+        costmap([[0, 0, 0, 0], [0, 100, 0, 0], [0, 0, 0, 100], [100, 0, 0, 0]])
+    )
+    requester._via_points_callback(via_path((3.5, 2.5)))
+    requester._initial_pose_callback(initial_pose(1.5, 1.5))
+    requester._goal_callback(pose_stamped(0.5, 3.5))
+
+    requester._dispatch_pending_goal()
+
+    sent = requester.sent_goals[0]
+    assert (sent.start.pose.position.x, sent.start.pose.position.y) != (1.5, 1.5)
+    assert (sent.goal.pose.position.x, sent.goal.pose.position.y) != (3.5, 2.5)
+    last = requester._pending_legs[-1][1]
+    assert (last.pose.position.x, last.pose.position.y) != (0.5, 3.5)

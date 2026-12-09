@@ -11,9 +11,21 @@ planner_server:
     planner_plugins: ["GridBased"]
     GridBased:
       plugin: "nav2_navfn_planner/NavfnPlanner"
-      tolerance: 0.30
+      # The survivor is an object on the ground, so the map marks the cell it
+      # occupies as an obstacle and the goal is never free space. The planner
+      # has to be allowed to stop short of it -- which is what we want the
+      # vehicle to do anyway. Measured on 2026-09-03_07-39-31: the free space
+      # reachable with a 0.22 m radius comes within 0.38 m of the survivor, so
+      # 0.30 leaves the goal unreachable and the planner returns nothing.
+      tolerance: 0.50
       use_astar: true
-      allow_unknown: false
+      # The mission's route leaves the mapped area. The UAV never covered the
+      # strip west of the cone square -- 63% of it is unknown -- and the
+      # intended approach runs up that side, so refusing unknown space forces
+      # the planner all the way around the east instead: 17.8 m against the
+      # 10.4 m the intended route costs. This is a real loosening: the vehicle
+      # is allowed to cross ground nothing has looked at.
+      allow_unknown: true
 
 global_costmap:
   global_costmap:
@@ -29,30 +41,54 @@ global_costmap:
       # treats cost >= 253 as an obstacle. inflation_radius below only shapes
       # the soft gradient beyond that band and never blocks a path.
       #
-      # Deliberately below the vehicle's 0.22 m radius to shrink that band.
-      # Counted off /global_costmap/costmap with the stack running:
+      # This is the vehicle's actual radius. It was held at 0.10 to shrink the
+      # blocked band back when the 2.5D conversion classified 15% of the map
+      # as obstacle from odometry drift; with that fixed the map runs 1-4% and
+      # the honest radius fits. Under-declaring it routes the vehicle's centre
+      # closer to a cone than its body fits, which is what made the path clip
+      # the cone row instead of taking the gap. Replayed on
+      # 2026-09-03_07-39-31, UGV marker to survivor marker:
       #
-      #            ground_test_06   ground_test_01
-      #   0.22 m       392 cells       2514 cells
-      #   0.11 m       149  (-62%)     1104  (-56%)
-      #   0.10 m       102  (-74%)      831  (-67%)
+      #                            path length   min clearance
+      #   0.10 / 3.0 / 0.50            6.42 m         0.15 m
+      #   0.22 / 3.0 / 0.50            6.05 m         0.27 m
+      #   0.22 / 1.5 / 1.00            6.67 m         0.27 m
+      #   0.30 / 1.5 / 1.00            7.08 m         0.31 m
       #
-      # 0.10 m is the first step that clears -60% on both. The band changes in
-      # whole cells at 0.05 m resolution, so 0.11 m still admits neighbours two
-      # cells away and lands short on the larger map.
+      # The vehicle's actual radius, and the value that decides whether the
+      # planner threads between two cones or goes around the row. Each cone
+      # blocks a disc of this radius around itself, so once it exceeds half
+      # the cone spacing the discs meet and a row of cones becomes a wall.
+      # Below that the row is a line of separate posts and the path weaves
+      # between them, which is what it was doing at 0.10.
       #
-      # The vehicle is 0.22 m in radius, so the planner will route its centre
-      # closer to an obstacle than the body actually fits. Raise this back to
-      # 0.22 for paths the vehicle can follow without clipping.
-      robot_radius: 0.10
+      # An earlier note here claimed the route closed above 0.14 m. That was
+      # wrong, and worth recording: the measurement was limited by the start
+      # cell, not by the cones. The UGV's own body stands 0.13 m above the
+      # ground, so with MIN_OBSTACLE_HEIGHT_M at 0.13 the rover is an obstacle
+      # in its own map and its marker cell has only 0.14 m of clearance. Start
+      # and goal both sit on their own bodies; measured with each allowed to
+      # sit within 0.6 m of its marker, the map stays connected to 0.30 m.
+      robot_radius: 0.22
       resolution: 0.05
-      track_unknown_space: true
+      # Paired with allow_unknown above: the costmap has to hand the planner
+      # unknown cells as traversable for the planner's permission to mean
+      # anything.
+      track_unknown_space: false
       plugins: ["static_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: true
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
+        # Beyond the blocked band this is only a preference, and how strong a
+        # one is entirely the decay rate: cost = 252 * exp(-scaling * (d - r)).
+        #
+        # These are the original values. A softer, wider gradient (1.5 / 1.00)
+        # buys a little more average clearance, but it paints most of the lot
+        # with cost and makes the costmap unreadable on the mission display.
+        # robot_radius above is what actually keeps the vehicle off the cones,
+        # so the gradient is left tight.
         cost_scaling_factor: 3.0
         inflation_radius: 0.50
       always_send_full_costmap: true
@@ -67,3 +103,18 @@ ugv_global_path_requester:
     goal_topic: /goal_pose
     path_topic: /planned_path
     broadcast_initial_tf: true
+    # The mission publishes the points its route has to pass through; the
+    # requester plans a leg to each in turn and joins them. NavFn only ever
+    # returns the cheapest route, so this is the only way to ask for the long
+    # way around an obstacle field.
+    via_points_topic: /mission/via_points
+    # The UGV and the survivor are both objects standing on the ground, so the
+    # 2.5D map marks the cells they occupy and Nav2 refuses a plan that starts
+    # or ends there. Each pose is moved to the nearest cell the planner will
+    # accept, up to this far.
+    costmap_topic: /global_costmap/costmap
+    snap_radius: 0.60
+    max_pose_cost: 98
+    # Keep this equal to the planner's allow_unknown above, or a pose lands in
+    # space the planner then refuses to leave.
+    snap_through_unknown: true
