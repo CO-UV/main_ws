@@ -58,9 +58,18 @@ Visualization Manager:
         Value: /main/uav/camera/depth_registered/image_rect
         Reliability Policy: Best Effort
       Normalize Range: true
+    - Class: rviz_default_plugins/Image
+      Name: ArUco debug view
+      Enabled: true
+      Topic:
+        Value: /main/aruco/debug_image
+        Depth: 5
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+      Normalize Range: true
     - Class: rviz_default_plugins/Odometry
       Name: Visual odometry
-      Enabled: true
+      Enabled: false
       Topic:
         Value: /vo/odom
         Reliability Policy: Reliable
@@ -68,9 +77,20 @@ Visualization Manager:
       Shape: Arrow
       Covariance:
         Value: false
-    - Class: rviz_default_plugins/PointCloud2
-      Name: RTAB-Map cloud
+    - Class: rtabmap_rviz_plugins/MapCloud
+      Name: RTAB-Map map cloud
       Enabled: true
+      Topic:
+        Value: /rtabmap/mapData
+        Depth: 5
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+      Style: Points
+      Size (m): 0.015
+      Color Transformer: RGB8
+    - Class: rviz_default_plugins/PointCloud2
+      Name: RTAB-Map grid cloud (fallback)
+      Enabled: false
       Topic:
         Value: /rtabmap/cloud_map
         Depth: 5
@@ -83,7 +103,7 @@ Visualization Manager:
       Name: RTAB-Map occupancy grid
       Enabled: false
       Topic:
-        Value: /map
+        Value: /rtabmap/map
         Durability Policy: Transient Local
         Reliability Policy: Reliable
     - Class: rviz_default_plugins/MarkerArray
