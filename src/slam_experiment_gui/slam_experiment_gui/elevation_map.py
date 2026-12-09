@@ -12,8 +12,35 @@ from .horizontal_alignment import Cloud, read_cloud, write_cloud
 
 
 ALGORITHM_VERSION = 1
-NAV2_ALGORITHM_VERSION = 1
+NAV2_ALGORITHM_VERSION = 3
 MAX_GRID_CELLS = 25_000_000
+#: Radius of the disk that estimates the ground under each cell. It has to be
+#: wider than the obstacles being looked for, or an obstacle becomes its own
+#: ground and disappears. 0.30 m clears a traffic cone lying on its side.
+GROUND_RADIUS_M = 0.30
+#: Radius cleared around each confirmed ArUco marker. The rover and the
+#: survivor are objects standing on the ground, so the height rule marks the
+#: cells they occupy: the vehicle becomes an obstacle in its own map and the
+#: goal is never free space. Wide enough to free the body under a marker,
+#: tight enough to leave a cone standing beside one.
+MARKER_CLEARANCE_M = 0.35
+#: How far a surface must stand above that ground to be an obstacle. A cone on
+#: its side peaks around 0.25 m, but only at its peak: most of its footprint
+#: sits between 0.05 and 0.15 m, so a threshold set at the peak marks the tip
+#: and leaves the body free. Measured over 21 fallen cones in
+#: 2026-09-03_07-39-31, as the fraction of each cone's footprint marked:
+#:
+#:   0.20 m -> 39%      0.15 m -> 61%      0.12 m -> 74%      0.10 m -> 82%
+#:
+#: with cells away from any cone going 1.2% -> 1.3% -> 1.7% -> 1.9% of the
+#: map.
+#:
+#: 0.13 marks a fallen cone down to nearly flat, which is what the mission
+#: needs seen, and it is also low enough to mark the UGV and the survivor
+#: themselves -- both stand more than 0.13 m off the ground. Start and goal
+#: therefore land on obstacles in their own map, and whatever consumes this
+#: has to allow them to sit a little off their markers.
+MIN_OBSTACLE_HEIGHT_M = 0.13
 
 
 def output_directory_name(resolution: float, min_points: int) -> str:
@@ -138,18 +165,92 @@ def write_height16(path: Path, values: np.ndarray) -> Dict:
     }
 
 
+def height_above_ground(
+    surface: np.ndarray, known: np.ndarray, radius_cells: int
+) -> np.ndarray:
+    """How far each cell's surface stands above the ground beneath it.
+
+    A grey-scale morphological opening -- erode, then dilate, with a disk
+    wider than the object -- strips anything narrower than the disk off the
+    surface and leaves the ground it was standing on. The difference is the
+    object's own height, measured against its own surroundings rather than
+    against one plane fitted to the whole map, so a slow bend in the
+    reconstructed floor does not register and a low object on a sloping
+    stretch still does.
+
+    Unknown cells enter the erosion as +inf, so a hole in the map can never
+    pull the ground estimate down and invent an obstacle beside itself.
+    """
+    if radius_cells < 1:
+        raise ValueError("Ground radius must cover at least one cell")
+    element = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * radius_cells + 1, 2 * radius_cells + 1)
+    )
+    filled = np.where(known, surface, np.inf).astype(np.float32)
+    eroded = cv2.erode(filled, element)
+    # A window with nothing known in it erodes to +inf. Dropping it to -inf
+    # keeps the dilation from spreading that emptiness over real ground.
+    eroded = np.where(np.isfinite(eroded), eroded, -np.inf)
+    ground = cv2.dilate(eroded, element)
+    height = np.where(known & np.isfinite(ground), surface - ground, np.nan)
+    return height.astype(np.float64)
+
+
+def marker_clearance_mask(
+    shape: Tuple[int, int],
+    lower_left: np.ndarray,
+    resolution: float,
+    markers,
+    radius: float,
+) -> np.ndarray:
+    """Cells within `radius` of a confirmed marker's XY position.
+
+    The markers stand on the two things the mission has to plan between, and
+    both are objects the height rule is right to see. Clearing a disc around
+    each is what lets a route start at the rover and end at the survivor.
+    """
+    cleared = np.zeros(shape, dtype=bool)
+    if radius <= 0:
+        return cleared
+    height, width = shape
+    rows, columns = np.mgrid[0:height, 0:width]
+    centre_x = lower_left[0] + (columns + 0.5) * resolution
+    centre_y = lower_left[1] + (rows + 0.5) * resolution
+    for x, y in markers:
+        cleared |= (centre_x - float(x)) ** 2 + (
+            centre_y - float(y)
+        ) ** 2 <= radius * radius
+    return cleared
+
+
 def classify_traversability(
     layers: Dict[str, np.ndarray],
     max_step_height: float = 0.30,
     max_roughness: float = 0.50,
     min_obstacle_cells: int = 2,
+    min_obstacle_height: float = MIN_OBSTACLE_HEIGHT_M,
+    ground_radius_cells: int = 6,
+    cleared: np.ndarray = None,
 ) -> Tuple[np.ndarray, Dict]:
     """Classify the 2.5D surface as a Nav2-style occupancy grid.
 
     The input elevation raster is already levelled per RTAB-Map map ID.  A
     slow residual bend in the reconstructed floor is therefore still
-    traversable; only abrupt changes between adjacent cells and a large
-    vertical spread inside one cell are treated as static obstacles.
+    traversable.  Three things make a cell an obstacle:
+
+    * an abrupt change in height between neighbouring cells,
+    * a large vertical spread inside one cell, and
+    * a surface standing above the ground around it.
+
+    `cleared` exempts cells from all three. It carries the discs around the
+    confirmed markers: the rover and the survivor are real objects and the
+    rules are right to see them, but a route has to be able to start at one
+    and finish at the other.
+
+    The first two only see an object by its edges or its sides, so they find
+    a standing cone and miss the same cone lying on its side: it is barely a
+    step up, and it is flat enough inside a cell.  The third measures the
+    object against the ground under it and catches it.
 
     Returned values follow nav_msgs/OccupancyGrid conventions: unknown=-1,
     free=0, occupied=100.  Row zero is the lower (minimum Y) map row.
@@ -158,6 +259,8 @@ def classify_traversability(
         raise ValueError("Traversability thresholds must be positive")
     if min_obstacle_cells <= 0:
         raise ValueError("Minimum obstacle component size must be positive")
+    if min_obstacle_height <= 0:
+        raise ValueError("Minimum obstacle height must be positive")
 
     elevation = layers["elevation_m"]
     roughness = layers["roughness_m"]
@@ -166,6 +269,16 @@ def classify_traversability(
 
     known = np.isfinite(elevation)
     obstacle = known & np.isfinite(roughness) & (roughness > max_roughness)
+
+    # The top of each cell, not its median: a cone lying across a cell
+    # boundary only fills part of the cell, and the median averages it away
+    # against the road beside it.
+    surface = layers.get("top_elevation_m")
+    if surface is None:
+        surface = elevation
+    height = height_above_ground(surface, known, ground_radius_cells)
+    standing = np.isfinite(height) & (height > min_obstacle_height)
+    obstacle |= standing
 
     # Mark both sides of an abrupt edge.  This keeps a vertical object top
     # from becoming a tiny free island and is later expanded by Nav2's robot
@@ -184,6 +297,15 @@ def classify_traversability(
         upper_slice[axis] = slice(1, None)
         obstacle[tuple(lower_slice)] |= jump
         obstacle[tuple(upper_slice)] |= jump
+
+    # Before the component filter, so clearing a marker cannot leave a stub
+    # of its object behind as an isolated island the filter then keeps.
+    cleared_cells = 0
+    if cleared is not None:
+        if cleared.shape != elevation.shape:
+            raise ValueError("Cleared mask must match the elevation grid")
+        cleared_cells = int((obstacle & cleared).sum())
+        obstacle = obstacle & ~cleared
 
     removed_cells = 0
     if min_obstacle_cells > 1 and np.any(obstacle):
@@ -206,6 +328,10 @@ def classify_traversability(
         "max_step_height_m": max_step_height,
         "max_roughness_m": max_roughness,
         "min_obstacle_component_cells": min_obstacle_cells,
+        "min_obstacle_height_m": min_obstacle_height,
+        "ground_radius_cells": int(ground_radius_cells),
+        "standing_above_ground_cells": int(standing.sum()),
+        "cleared_around_markers_cells": cleared_cells,
         "removed_isolated_obstacle_cells": removed_cells,
     }
     return occupancy, details
@@ -231,6 +357,10 @@ def _nav2_cache_key(
     max_step_height: float,
     max_roughness: float,
     min_obstacle_cells: int,
+    min_obstacle_height: float,
+    ground_radius: float,
+    markers,
+    marker_clearance: float,
 ) -> Dict:
     stat = height_map_path.stat()
     return {
@@ -240,6 +370,12 @@ def _nav2_cache_key(
         "max_step_height_m": max_step_height,
         "max_roughness_m": max_roughness,
         "min_obstacle_component_cells": min_obstacle_cells,
+        "min_obstacle_height_m": min_obstacle_height,
+        "ground_radius_m": ground_radius,
+        "marker_clearance_m": marker_clearance,
+        "marker_positions_xy_m": [
+            [round(float(x), 4), round(float(y), 4)] for x, y in markers
+        ],
     }
 
 
@@ -249,6 +385,10 @@ def build_nav2_map(
     max_roughness: float = 0.50,
     min_obstacle_cells: int = 2,
     regenerate: bool = False,
+    min_obstacle_height: float = MIN_OBSTACLE_HEIGHT_M,
+    ground_radius: float = GROUND_RADIUS_M,
+    markers=(),
+    marker_clearance: float = MARKER_CLEARANCE_M,
 ) -> Tuple[Path, Dict]:
     """Convert cached 2.5D layers to a map_server PGM/YAML pair."""
     map_2p5d_dir = map_2p5d_dir.resolve()
@@ -262,6 +402,11 @@ def build_nav2_map(
         raise ValueError("Traversability thresholds must be positive")
     if min_obstacle_cells <= 0:
         raise ValueError("Minimum obstacle component size must be positive")
+    if min_obstacle_height <= 0 or ground_radius <= 0:
+        raise ValueError("Obstacle height and ground radius must be positive")
+    if marker_clearance < 0:
+        raise ValueError("Marker clearance cannot be negative")
+    markers = [(float(x), float(y)) for x, y in markers]
 
     yaml_path = map_2p5d_dir / "nav2_map.yaml"
     pgm_path = map_2p5d_dir / "nav2_map.pgm"
@@ -271,6 +416,10 @@ def build_nav2_map(
         max_step_height,
         max_roughness,
         min_obstacle_cells,
+        min_obstacle_height,
+        ground_radius,
+        markers,
+        marker_clearance,
     )
     if (
         not regenerate
@@ -292,6 +441,7 @@ def build_nav2_map(
         layers = {
             "elevation_m": archive["elevation_m"],
             "roughness_m": archive["roughness_m"],
+            "top_elevation_m": archive["top_elevation_m"],
         }
         resolution = float(archive["resolution_m"])
         lower_left = archive["lower_left_xy_m"].astype(float)
@@ -300,6 +450,15 @@ def build_nav2_map(
         max_step_height=max_step_height,
         max_roughness=max_roughness,
         min_obstacle_cells=min_obstacle_cells,
+        min_obstacle_height=min_obstacle_height,
+        ground_radius_cells=max(1, int(round(ground_radius / resolution))),
+        cleared=marker_clearance_mask(
+            layers["elevation_m"].shape,
+            lower_left,
+            resolution,
+            markers,
+            marker_clearance,
+        ),
     )
 
     _write_binary_pgm(pgm_path, occupancy)
@@ -331,6 +490,7 @@ def build_nav2_map(
         "map_image": str(pgm_path),
         "preview_image": str(map_2p5d_dir / "nav2_traversability.png"),
         "resolution_m": resolution,
+        "ground_radius_m": ground_radius,
         "origin_xy_yaw": [float(lower_left[0]), float(lower_left[1]), 0.0],
         "width": int(occupancy.shape[1]),
         "height": int(occupancy.shape[0]),

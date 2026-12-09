@@ -8,6 +8,7 @@ from slam_experiment_gui.horizontal_alignment import (
     discover_submaps,
     fit_horizontal_rotation,
     horizontal_output_stem,
+    pose_corrections,
     read_cloud,
     select_submaps,
     transform_cloud,
@@ -124,5 +125,43 @@ def test_plane_rotation_and_ply_round_trip(tmp_path):
 def test_horizontal_output_stem_is_stable():
     assert (
         horizontal_output_stem(4, 0.03, 5.0)
-        == "horizontal_opt3_d4_v0p030_r5p000"
+        == "horizontal_opt1_d4_v0p030_r5p000"
     )
+
+
+def test_horizontal_output_stem_separates_optimization_levels():
+    # Products from two pose modes must never share a name: the cache is keyed
+    # on it, and the two clouds are metres apart on a drifting run.
+    assert horizontal_output_stem(4, 0.03, 5.0, 3) != horizontal_output_stem(
+        4, 0.03, 5.0, 1
+    )
+
+
+def test_pose_correction_maps_odometry_onto_optimized_poses():
+    odometry_stamps = np.array([10.0, 11.0, 12.0])
+    odometry = np.tile(np.eye(4), (3, 1, 1))
+    odometry[:, :3, 3] = [[0, 0, 0], [1, 0, 0], [2, 0, 0]]
+    optimized = np.tile(np.eye(4), (3, 1, 1))
+    optimized[:, :3, 3] = [[0, 0, 0], [1, 0, 0.5], [2, 0, 1.0]]
+
+    stamps, correction = pose_corrections(
+        (odometry_stamps, odometry), (odometry_stamps, optimized)
+    )
+
+    assert len(stamps) == 3
+    for index in range(3):
+        moved = correction[index] @ np.append(odometry[index, :3, 3], 1.0)
+        assert np.allclose(moved[:3], optimized[index, :3, 3])
+
+
+def test_pose_correction_drops_nodes_the_export_did_not_keep():
+    odometry_stamps = np.array([10.0, 11.0, 12.0])
+    odometry = np.tile(np.eye(4), (3, 1, 1))
+    optimized = np.tile(np.eye(4), (2, 1, 1))
+
+    stamps, correction = pose_corrections(
+        (odometry_stamps, odometry), (np.array([10.0, 99.0]), optimized)
+    )
+
+    assert stamps.tolist() == [10.0]
+    assert correction.shape == (1, 4, 4)

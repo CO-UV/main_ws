@@ -9,8 +9,15 @@ The chain is:
 
     marker (odom frame, stamp)
       -> map_id, from the RTAB-Map Node whose stamp is closest
+      -> that node's odom -> optimized correction, when the cloud was exported
+         from graph-optimized poses rather than raw odometry
       -> that submap's rotation/translation, from the alignment metadata
       -> aligned position, identical to how the submap's points were moved
+
+The correction step is what keeps a marker on the map once loop closures are
+replayed: the marker is logged in the odometry frame, and on a flight long
+enough to drift, that frame is up to a metre away from where the optimized
+cloud puts the same ground.
 
 A marker whose submap was excluded from alignment (RTAB-Map keeps single-node
 map IDs from odometry resets, which cannot produce a stable ground plane) has
@@ -26,7 +33,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 
-ALGORITHM_VERSION = 1
+ALGORITHM_VERSION = 2
 #: A marker stamp further than this from any node stamp is still resolved, but
 #: flagged: the submap it lands in is likely not the one it was seen in.
 STAMP_TOLERANCE_S = 1.0
@@ -115,6 +122,38 @@ def resolve_submap(stamp: float, nodes: Sequence[Tuple[float, int, int]]) -> Opt
     }
 
 
+def submap_corrections(metadata: Dict, metadata_dir: Path) -> Dict[int, Dict]:
+    """Load each map's per-node odom -> optimized correction, if it has one.
+
+    A cloud exported with raw odometry poses has no correction file and needs
+    none. A missing file for a map that claims one is reported by raising: a
+    marker silently left in the odometry frame would sit metres off the map.
+    """
+    corrections: Dict[int, Dict] = {}
+    for entry in metadata.get("maps", []):
+        detail = entry.get("pose_correction")
+        if not detail:
+            continue
+        path = Path(metadata_dir) / detail["file"]
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Alignment metadata references a missing pose correction: {path}"
+            )
+        with np.load(path) as archive:
+            corrections[int(entry["map_id"])] = {
+                "stamps": archive["stamps"],
+                "correction": archive["correction"],
+            }
+    return corrections
+
+
+def correction_at(correction: Dict, stamp: float) -> np.ndarray:
+    """The correction sampled at the node closest in time to a stamp."""
+    stamps = correction["stamps"]
+    index = int(np.argmin(np.abs(stamps - float(stamp))))
+    return np.asarray(correction["correction"][index], dtype=np.float64)
+
+
 def submap_transforms(metadata: Dict) -> Dict[int, Dict]:
     """Index the alignment metadata's per-map transforms by map_id."""
     transforms = {}
@@ -132,11 +171,17 @@ def submap_transforms(metadata: Dict) -> Dict[int, Dict]:
 
 
 def align_markers(
-    records: Sequence[Dict], database: Path, metadata: Dict
+    records: Sequence[Dict],
+    database: Path,
+    metadata: Dict,
+    metadata_dir: Optional[Path] = None,
 ) -> Dict:
     """Apply each marker's own submap transform. Never guesses a missing one."""
     nodes = node_stamps(database)
     transforms = submap_transforms(metadata)
+    corrections = submap_corrections(
+        metadata, Path(metadata_dir) if metadata_dir else Path(database).parent
+    )
     excluded = {
         int(item["map_id"]): item for item in metadata.get("excluded_maps", [])
     }
@@ -170,12 +215,24 @@ def align_markers(
             unaligned.append({**record, "submap": submap, "reason": reason})
             continue
 
-        rotation = transform["rotation"]
-        position = rotation @ np.asarray(
+        position = np.asarray(
             reference["position_m"], dtype=np.float64
-        ).reshape(3) + transform["translation_m"]
+        ).reshape(3)
+        orientation = list(reference["orientation_xyzw"])
+        correction = corrections.get(map_id)
+        if correction is not None:
+            # Same node the submap was resolved against, so the marker moves
+            # exactly as the points recorded beside it did.
+            matrix = correction_at(correction, submap["nearest_node_stamp"])
+            position = matrix[:3, :3] @ position + matrix[:3, 3]
+            orientation = _quaternion_multiply(
+                _quaternion_from_matrix(matrix[:3, :3]), orientation
+            )
+
+        rotation = transform["rotation"]
+        position = rotation @ position + transform["translation_m"]
         orientation = _quaternion_multiply(
-            _quaternion_from_matrix(rotation), reference["orientation_xyzw"]
+            _quaternion_from_matrix(rotation), orientation
         )
         aligned.append(
             {
@@ -190,6 +247,7 @@ def align_markers(
                 "submap": submap,
                 "source_frame": record.get("reference_frame"),
                 "source_position_m": reference["position_m"],
+                "pose_correction_applied": correction is not None,
                 "aligned_position_m": [float(value) for value in position],
                 "aligned_orientation_xyzw": orientation,
             }
@@ -198,7 +256,9 @@ def align_markers(
     return {
         "format": "ArUco markers carried through per-submap horizontal alignment",
         "algorithm_version": ALGORITHM_VERSION,
-        "transform_formula": "aligned_xyz = rotation @ reference_xyz + translation_m",
+        "transform_formula": (
+            "aligned_xyz = rotation @ (correction @ reference_xyz) + translation_m"
+        ),
         "database": str(Path(database).resolve()),
         "marker_count": len(aligned),
         "markers": aligned,
@@ -301,12 +361,12 @@ def load_marker_records(database: Path) -> List[Dict]:
     """Read the run's confirmed markers, newest confirmation per marker ID."""
     # Imported here so the GUI package does not hard-depend on uav_aruco just
     # to open a map folder that has no markers.
-    from uav_aruco.marker_log import latest_per_marker, read_records
+    from uav_aruco.marker_log import first_per_marker, read_records
 
     log_path = find_marker_log(database)
     if log_path is None:
         return []
-    return latest_per_marker(read_records(log_path))
+    return first_per_marker(read_records(log_path))
 
 
 def _write_overlay(
@@ -350,7 +410,9 @@ def build_marker_overlay(
     if not records:
         return None
     return _write_overlay(
-        align_markers(records, database, metadata),
+        # The pose corrections sit beside the aligned cloud, which is where
+        # this overlay is written too.
+        align_markers(records, database, metadata, metadata_dir=output_dir),
         find_marker_log(database),
         output_dir,
         "aligned_markers.json",

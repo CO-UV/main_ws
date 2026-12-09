@@ -8,6 +8,7 @@ import pytest
 from slam_experiment_gui.marker_map import (
     align_markers,
     node_stamps,
+    submap_corrections,
     place_markers_on_direct_export,
     resolve_submap,
     submap_transforms,
@@ -279,3 +280,78 @@ def test_direct_placement_keeps_the_fields_the_rviz_overlay_needs():
     ):
         assert key in marker
     assert result["transform_formula"].endswith("(no submap transform)")
+
+
+def correction_metadata(tmp_path, map_id, stamps, corrections, rotation=None):
+    """Alignment metadata whose map carries a saved pose-correction file."""
+    name = f"map{map_id}_poses.npz"
+    np.savez_compressed(
+        tmp_path / name,
+        stamps=np.asarray(stamps, dtype=np.float64),
+        correction=np.asarray(corrections, dtype=np.float64),
+    )
+    metadata = metadata_with(
+        [(map_id, rotation or np.eye(3).tolist(), [0.0, 0.0, 0.0])]
+    )
+    metadata["maps"][0]["pose_correction"] = {"file": name}
+    return metadata
+
+
+def test_marker_rides_the_pose_correction_of_its_own_node(tmp_path):
+    database = make_database(tmp_path / "rtabmap.db", [(1, 0, 10.0), (2, 0, 60.0)])
+    early = np.eye(4)
+    late = np.eye(4)
+    late[:3, 3] = [0.0, 0.0, 1.5]
+    metadata = correction_metadata(tmp_path, 0, [10.0, 60.0], [early, late])
+
+    # Confirmed at the late node, where odometry had drifted 1.5 m upward.
+    record = marker_record(first=59.0, last=61.0, position=(1.0, 2.0, 0.0))
+    result = align_markers([record], database, metadata, metadata_dir=tmp_path)
+
+    marker = result["markers"][0]
+    assert marker["pose_correction_applied"] is True
+    assert np.allclose(marker["aligned_position_m"], [1.0, 2.0, 1.5])
+
+
+def test_marker_without_a_correction_is_left_in_the_odometry_frame(tmp_path):
+    database = make_database(tmp_path / "rtabmap.db", [(1, 0, 10.0)])
+    metadata = metadata_with([(0, np.eye(3).tolist(), [0.0, 0.0, 0.0])])
+
+    result = align_markers(
+        [marker_record(position=(1.0, 2.0, 3.0))],
+        database,
+        metadata,
+        metadata_dir=tmp_path,
+    )
+
+    marker = result["markers"][0]
+    assert marker["pose_correction_applied"] is False
+    assert np.allclose(marker["aligned_position_m"], [1.0, 2.0, 3.0])
+
+
+def test_correction_is_applied_before_the_levelling_rotation(tmp_path):
+    database = make_database(tmp_path / "rtabmap.db", [(1, 0, 10.0)])
+    correction = np.eye(4)
+    correction[:3, 3] = [0.0, 1.0, 0.0]
+    metadata = correction_metadata(
+        tmp_path, 0, [10.0], [correction], rotation=rotation_about_x(90.0)
+    )
+
+    result = align_markers(
+        [marker_record(position=(0.0, 0.0, 0.0))],
+        database,
+        metadata,
+        metadata_dir=tmp_path,
+    )
+
+    # Correct first (0,1,0), then rotate 90 deg about x -> (0,0,1). Rotating
+    # first and correcting afterwards would give (0,1,0).
+    assert np.allclose(result["markers"][0]["aligned_position_m"], [0.0, 0.0, 1.0])
+
+
+def test_a_missing_correction_file_is_reported_not_ignored(tmp_path):
+    metadata = metadata_with([(0, np.eye(3).tolist(), [0.0, 0.0, 0.0])])
+    metadata["maps"][0]["pose_correction"] = {"file": "gone.npz"}
+
+    with pytest.raises(FileNotFoundError):
+        submap_corrections(metadata, tmp_path)

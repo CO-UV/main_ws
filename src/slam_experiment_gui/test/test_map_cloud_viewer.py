@@ -75,7 +75,9 @@ def test_horizontal_alignment_flag_is_available(tmp_path):
     arguments = parse_arguments([str(database), "--horizontal-align"])
 
     assert arguments.horizontal_align is True
-    assert arguments.optimization == 3
+    # Alignment used to demand raw odometry poses. It now levels the optimized
+    # cloud instead, so the loop closures the run found are not thrown away.
+    assert arguments.optimization == 1
 
 
 def test_2p5d_arguments_enable_horizontal_surface_defaults(tmp_path):

@@ -20,8 +20,15 @@ from rclpy.node import Node
 from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Header
 
-from .elevation_map import build_2p5d_map, build_nav2_map, output_directory_name
-from .horizontal_alignment import build_horizontal_cloud
+from .elevation_map import (
+    GROUND_RADIUS_M,
+    MARKER_CLEARANCE_M,
+    MIN_OBSTACLE_HEIGHT_M,
+    build_2p5d_map,
+    build_nav2_map,
+    output_directory_name,
+)
+from .horizontal_alignment import DEFAULT_OPTIMIZATION, build_horizontal_cloud
 from .marker_map import build_direct_marker_overlay, build_marker_overlay
 
 
@@ -393,7 +400,15 @@ class CloudPublisher(Node):
 def parse_arguments(argv: Optional[Sequence[str]] = None):
     parser = argparse.ArgumentParser()
     parser.add_argument("database", type=Path)
-    parser.add_argument("--optimization", type=int, choices=(0, 1, 2, 3), default=3)
+    parser.add_argument(
+        "--optimization",
+        type=int,
+        choices=(0, 1, 2, 3),
+        default=DEFAULT_OPTIMIZATION,
+        help="rtabmap-export --opt: 0=full global, 1=iterative global, "
+        "2=stored poses, 3=raw odometry. 3 ignores every loop closure the "
+        "run found, which shows up as a floor that drifts apart.",
+    )
     parser.add_argument("--decimation", type=int, default=4)
     parser.add_argument("--voxel", type=float, default=0.03)
     parser.add_argument("--max-range", type=float, default=5.0)
@@ -421,6 +436,21 @@ def parse_arguments(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--max-step-height", type=float, default=0.30)
     parser.add_argument("--max-roughness", type=float, default=0.50)
     parser.add_argument("--min-obstacle-cells", type=int, default=2)
+    parser.add_argument(
+        "--min-obstacle-height", type=float, default=MIN_OBSTACLE_HEIGHT_M,
+        help="Height above the surrounding ground that makes a cell an "
+        "obstacle. This is what catches a cone lying on its side.",
+    )
+    parser.add_argument(
+        "--marker-clearance", type=float, default=MARKER_CLEARANCE_M,
+        help="Radius cleared of obstacles around each confirmed marker, so a "
+        "route can start at the rover and end at the survivor.",
+    )
+    parser.add_argument(
+        "--ground-radius", type=float, default=GROUND_RADIUS_M,
+        help="Radius of the disk used to estimate the ground under a cell. "
+        "Must be wider than the obstacles being looked for.",
+    )
     parser.add_argument("--no-rviz", action="store_true")
     parser.add_argument(
         "--topic",
@@ -436,10 +466,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         raise FileNotFoundError(database)
     map_2p5d_requested = args.map_2p5d or args.nav2_plan
     horizontal_requested = args.horizontal_align or map_2p5d_requested
-    if horizontal_requested and args.optimization != 3:
-        raise ValueError(
-            "Horizontal alignment requires raw odometry poses (--optimization 3)"
-        )
 
     topic = args.topic or viewer_topic(database)
     markers = None
@@ -452,6 +478,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             voxel=args.voxel,
             max_range=args.max_range,
             regenerate=args.regenerate,
+            optimization=args.optimization,
         )
         # Markers must ride the same per-submap transform as the points they
         # were seen against, so this can only run once alignment is done.
@@ -482,6 +509,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     max_roughness=args.max_roughness,
                     min_obstacle_cells=args.min_obstacle_cells,
                     regenerate=args.regenerate,
+                    min_obstacle_height=args.min_obstacle_height,
+                    ground_radius=args.ground_radius,
+                    markers=[
+                        (position[0], position[1])
+                        for marker in (markers or [])
+                        if (position := marker.get("aligned_position_m"))
+                    ],
+                    marker_clearance=args.marker_clearance,
                 )
                 # RGB is more useful than elevation coloring when manually
                 # choosing an ArUco target in the top-down planning view.
